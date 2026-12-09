@@ -84,11 +84,18 @@ def _run(job):
 def _reset():
     """Forget all variables and start again with one empty document."""
     _scope.clear()
-    while c4d.documents.GetFirstDocument() is not None:
-        c4d.documents.KillDocument(c4d.documents.GetFirstDocument())
     doc = c4d.documents.BaseDocument()
     c4d.documents.InsertBaseDocument(doc)
     c4d.documents.SetActiveDocument(doc)
+    # Close every other document. Not "until none is left": Cinema 4D always keeps one
+    # open and makes a new one when the last is closed, so that would never end.
+    for _ in range(1000):
+        other = c4d.documents.GetFirstDocument()
+        if other == doc:
+            other = other.GetNext()
+        if other is None:
+            break
+        c4d.documents.KillDocument(other)
     return {"ok": True, "out": ""}
 
 

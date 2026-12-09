@@ -343,6 +343,9 @@ def run(version, a):
 def simple(version, op):
     try:
         reply = ask(version, {"op": op}, timeout=30)
+    except socket.timeout:
+        say("no answer from workbench %s in 30s; see: c4d status" % version)
+        return EXIT_STUCK
     except (NotRunning, OSError):
         say("workbench %s is not running" % version)
         return 1

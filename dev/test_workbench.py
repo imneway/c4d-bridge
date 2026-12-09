@@ -19,6 +19,7 @@ HOME = os.path.join(os.environ["LOCALAPPDATA"], "c4d-bridge")
 OUT = os.path.join(ROOT, "dev", "out")
 os.makedirs(OUT, exist_ok=True)
 failed = []
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def c4d(*args, stdin=None, timeout=400):
@@ -56,8 +57,9 @@ try:
     p = c4d("run", "-c", "print(kept['n'] + 1, cube.GetName(), len(doc.GetObjects()))")
     check("variables and scene survive between commands", p.stdout.split() == ["42", "Cube", "1"], p.stdout.strip())
 
-    p = c4d("run", "-c", "print('中文 ✓ é')")
-    check("non-English text comes back intact", p.stdout.strip() == "中文 ✓ é", p.stdout.strip())
+    text = "\u4e2d\u6587 \u2713 \u00e9"
+    p = c4d("run", "-c", "print(%r)" % text)
+    check("non-English text comes back intact", p.stdout.strip() == text, p.stdout.strip())
 
     with tempfile.TemporaryDirectory() as tmp:
         script = os.path.join(tmp, "脚本 one.py")
@@ -109,7 +111,7 @@ d.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
 bmp = c4d.bitmaps.BaseBitmap(); bmp.Init(480, 270, 24)
 t = time.time()
 res = c4d.documents.RenderDocument(d, rd.GetDataInstance(), bmp, c4d.RENDERFLAGS_EXTERNAL)
-shades = len({bmp.GetPixel(x, y) for x in range(0, 480, 8) for y in range(0, 270, 8)})
+shades = len({tuple(bmp.GetPixel(x, y)) for x in range(0, 480, 8) for y in range(0, 270, 8)})
 bmp.Save(sys.argv[1], c4d.FILTER_PNG)
 c4d.documents.KillDocument(d)
 print(res, shades, round(time.time() - t, 1))
