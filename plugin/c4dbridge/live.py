@@ -7,6 +7,7 @@ which has a window and a person working in it.
 The rules of live mode are kept in c4dbridge.pyp (`_run_live`); this file is only the
 plumbing and the window.
 """
+import os
 import c4d
 from c4d import gui, plugins
 
@@ -17,10 +18,13 @@ PANEL_ID = 1000007
 
 CHECK_ALLOW = 1001
 TEXT_LOG = 1002
+BUTTON_BACKUPS = 1003
 LINES = 30
+EMPTY = "Claude 查看或修改这个场景时，会一条条记在这里。"
 
 host = {}      # filled in by c4dbridge.pyp: "drain" (run waiting jobs), "allowed" (is the switch
-               # on), "allow" (set the switch), "log" (list of lines for the panel)
+               # on), "allow" (set the switch), "log" (list of lines for the panel),
+               # "backups" (the folder with the copies saved before each change)
 _panel = None
 
 
@@ -51,6 +55,7 @@ class Panel(gui.GeDialog):
         self.AddCheckbox(CHECK_ALLOW, c4d.BFH_LEFT, 0, 0, "允许 Claude 修改这个场景")
         self.AddMultiLineEditText(TEXT_LOG, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 320, 120,
                                   c4d.DR_MULTILINE_READONLY | c4d.DR_MULTILINE_WORDWRAP)
+        self.AddButton(BUTTON_BACKUPS, c4d.BFH_LEFT, 0, 0, "打开修改前的备份")
         self.GroupEnd()
         return True
 
@@ -61,7 +66,7 @@ class Panel(gui.GeDialog):
 
     def Refresh(self):
         self.SetBool(CHECK_ALLOW, host["allowed"]())
-        text = "\n".join(reversed(host["log"]()[-LINES:]))   # newest first
+        text = "\n".join(reversed(host["log"]()[-LINES:])) or EMPTY   # newest first
         if text != self.GetString(TEXT_LOG):
             self.SetString(TEXT_LOG, text)
 
@@ -72,6 +77,10 @@ class Panel(gui.GeDialog):
         if id == CHECK_ALLOW:
             host["allow"](self.GetBool(CHECK_ALLOW))
             self.Refresh()
+        elif id == BUTTON_BACKUPS:
+            folder = host["backups"]()
+            os.makedirs(folder, exist_ok=True)
+            c4d.storage.ShowInFinder(folder, True)
         return True
 
     def DestroyWindow(self):

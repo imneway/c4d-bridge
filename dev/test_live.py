@@ -182,6 +182,11 @@ bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
 
     live("run", "-c", "c4d.CallCommand(%d)" % 1000007)
     time.sleep(1.5)
+    p = live("run", "-c", "import sys; live = sys.modules['live']; live.host['log']().clear(); live._panel.Refresh(); print(live._panel.GetString(1002)); print(live.host['backups']())")
+    check("an empty panel says what will appear there, and knows where the backups are",
+          p.stdout.startswith("Claude 查看或修改这个场景时") and p.stdout.strip().endswith("backups"), (p.stdout + p.stderr).strip()[-200:])
+    live("run", "-c", "import sys; sys.modules['live'].host['log']().extend(['修改：加一个立方体和一个球', '已拒绝修改（开关未打开）'])")
+    time.sleep(1.5)
     p = live("run", "-c", "import sys; p = sys.modules['live']._panel; print(p.GetBool(1001)); print(p.GetString(1002))")
     check("the panel shows the switch and what was done, in the user's words",
           p.stdout.startswith("True") and "修改：加一个立方体和一个球" in p.stdout and "已拒绝修改（开关未打开）" in p.stdout, p.stderr.strip()[-200:])
