@@ -117,8 +117,13 @@ def _run(job, doc=None):
         reply["ok"] = False
         reply["err"] = "".join(traceback.format_exception(type(e), e, e.__traceback__.tb_next))
     finally:
-        with _lock:   # the script is over: from here on a cancel has nothing to interrupt
-            _now.update(id=None, since=None)
+        for _ in range(3):    # even if a cancel lands right here
+            try:
+                with _lock:   # the script is over: from here on a cancel has nothing to interrupt
+                    _now.update(id=None, since=None)
+                break
+            except KeyboardInterrupt:
+                pass
     reply["ms"] = round((time.perf_counter() - t) * 1000, 2)
 
 
@@ -289,11 +294,10 @@ def _run_live(job):
     try:
         _run(job, real)
     finally:
-        for _ in range(3):    # a cancel that arrives late must not leave the undo step open
+        # a cancel that arrives late must not leave the undo step open (ending it twice does no harm)
+        for step in (real.EndUndo, real.EndUndo, c4d.EventAdd, c4d.EventAdd):
             try:
-                real.EndUndo()
-                c4d.EventAdd()
-                break
+                step()
             except KeyboardInterrupt:
                 pass
     job["reply"]["backup"] = backup

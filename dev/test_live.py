@@ -137,10 +137,6 @@ try:
           "Only in the copy [Cube]" in p.stdout and "(200, 200, 200)" in p.stdout and "WARNING" not in p.stderr
           and q.returncode == 0 and "Width" in q.stdout and "WARNING" not in q.stderr, (p.stderr + q.stderr).strip()[-200:])
 
-    live("run", "--edit", "-c", "kept = doc")
-    p = live("run", "-c", "print('kept' in dir())")
-    check("nothing is kept from one script to the next, so none can reach the open document through a leftover", p.stdout.strip() == "False")
-
     check("the test switch turns edits on", raw(state, {"op": "allow", "on": True}).get("ok") and "edits allowed" in c4d("status").stdout)
 
     edit = '''
@@ -157,6 +153,11 @@ bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
 
     live("run", "-c", "c4d.documents.GetActiveDocument().DoUndo()")
     check("one Ctrl+Z takes the whole edit back", "objects: 0" in live("scene").stdout)
+
+    p = live("run", "--edit", "-c", "kept = doc")
+    q = live("run", "-c", "print('kept' in dir())")
+    check("nothing is kept from one script to the next, so none can reach the open document through a leftover",
+          p.returncode == 0 and q.stdout.strip() == "False", (p.stderr + q.stdout).strip()[-200:])
 
     p = live("run", "--edit", "-c", "bridge.insert(c4d.BaseObject(c4d.Ocone)).SetName('Cone'); cam = bridge.insert(c4d.BaseObject(c4d.Ocamera)); "
              "cam.SetAbsPos(c4d.Vector(0, 200, -800)); doc.GetRenderBaseDraw().SetSceneCamera(cam)")

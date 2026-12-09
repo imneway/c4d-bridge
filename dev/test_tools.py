@@ -191,6 +191,25 @@ print(at(151, 175), at(264, 175), at(489, 175), at(320, 300), b.GetBw(), b.GetBh
           and "Octane kernel: Path Tracing" in s and "640x360" in s and "tags: Octane Light" in s and "tags: Octane Environment" in s and "tags: Octane Camera" in s,
           "red %s gold %s glow %s floor %s  %s" % (red, gold, glow, floor, p.stderr.strip()[-200:]))
 
+    c4d("reset")
+    undo = '''
+o = bridge.octane
+view = doc.GetRenderBaseDraw()
+main = bridge.insert(c4d.BaseObject(c4d.Ocamera)); main.SetName("MainCam"); view.SetSceneCamera(main)
+doc.StartUndo(); o.camera(name="New"); doc.EndUndo()
+print(view.GetSceneCamera(doc).GetName())
+doc.DoUndo()
+print(view.GetSceneCamera(doc).GetName(), doc.SearchObject("New"))
+rig = bridge.insert(c4d.BaseObject(c4d.Onull)); rig.SetAbsRot(c4d.Vector(1.2, 0.3, 0)); rig.SetAbsPos(c4d.Vector(50, 0, 80))
+cam = bridge.insert(c4d.BaseObject(c4d.Ocamera), parent=rig); cam.SetAbsPos(c4d.Vector(0, 200, -500))
+o.look_at(cam, (0, 100, 0))
+aim = (c4d.Vector(0, 100, 0) - cam.GetMg().off).GetNormalized()
+print(round((cam.GetMg().v3 - aim).GetLength(), 4))
+'''
+    p = c4d("run", "-", stdin=undo)
+    check("undoing a new camera goes back to the camera used before, and look_at aims right under a turned parent",
+          p.returncode == 0 and p.stdout.split() == ["New", "MainCam", "None", "0.0"], (p.stdout + p.stderr).strip()[-200:])
+
     p = c4d("render", out("tools_bad.gif"))
     check("an unsupported picture type is refused with a clear message", p.returncode == 1 and "unsupported picture type" in p.stderr)
 finally:

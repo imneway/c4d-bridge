@@ -370,7 +370,7 @@ def live_states():
         finally:
             LIVE = keep
         # the token went with the question, so an "ok" can only come from that very plugin
-        if s and s.get("ok") and s.get("live") and s.get("pid") == state["pid"]:
+        if isinstance(s, dict) and s.get("ok") and s.get("live") and s.get("pid") == state["pid"]:
             found.append(dict(state, allow=s.get("allow"), busy=s.get("busy")))
     return found
 

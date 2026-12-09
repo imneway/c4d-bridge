@@ -97,10 +97,17 @@ def assign(obj, mat):
 
 
 def look_at(obj, target):
-    """Turn an object so that it faces a point (cameras and lights look along their +Z)."""
-    direction = _vector(target) - obj.GetMg().off
+    """Turn an object so that it faces a point (cameras and lights look along their +Z).
+    Works for a child of a turned parent too; its size is kept."""
+    mg = obj.GetMg()
+    direction = _vector(target) - mg.off
     if direction.GetLength() > 1e-6:
-        obj.SetAbsRot(c4d.utils.VectorToHPB(direction))
+        if obj.GetDocument():
+            bridge.change(obj)
+        m = c4d.utils.HPBToMatrix(c4d.utils.VectorToHPB(direction))
+        m.off = mg.off
+        m.v1, m.v2, m.v3 = m.v1 * mg.v1.GetLength(), m.v2 * mg.v2.GetLength(), m.v3 * mg.v3.GetLength()
+        obj.SetMg(m)
     return obj
 
 
@@ -118,9 +125,9 @@ def light(name="Light", pos=(0, 300, 0), target=None, power=30.0, size=(200, 200
     tag[1152] = float(temperature)                # Temperature
     tag[1166] = True                              # Surface brightness
     tag[1163] = bool(visible)                     # Camera visibility
-    bridge.insert(obj, doc=doc)
     if target is not None:
         look_at(obj, target)
+    bridge.insert(obj, doc=doc)
     return obj
 
 
@@ -155,10 +162,12 @@ def camera(pos=(0, 150, -800), target=(0, 100, 0), focal=36.0, name="Camera", us
     cam[c4d.CAMERA_FOCUS] = float(focal)
     cam.SetAbsPos(_vector(pos))
     cam.MakeTag(CAMERA_TAG)
-    bridge.insert(cam, doc=doc)
     look_at(cam, target)
-    if use:
-        doc.GetRenderBaseDraw().SetSceneCamera(cam)
+    bridge.insert(cam, doc=doc)
+    view = doc.GetRenderBaseDraw() if use else None
+    if view is not None:
+        doc.AddUndo(c4d.UNDOTYPE_CHANGE_SMALL, view)   # so that Ctrl+Z goes back to the camera used before
+        view.SetSceneCamera(cam)
     return cam
 
 
