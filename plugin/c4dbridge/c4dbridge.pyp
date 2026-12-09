@@ -32,53 +32,67 @@ T0 = time.time()
 _token = secrets.token_hex(16)
 _jobs = queue.Queue()
 _scope = {}                                            # survives from one job to the next
-_now = {"since": None, "what": "", "thread": None}     # the job that is running
+_lock = threading.Lock()                               # guards _now, _waiting and _closing
+_now = {"id": None, "since": None, "what": "", "thread": None, "cancel": False}   # the running job
+_waiting = {}                                          # id -> job, for jobs that have not started yet
+_closing = False
 _info = {"pid": os.getpid(), "c4d": c4d.GetC4DVersion(), "ready": False}
+_real = sys.stdout, sys.stderr, list(sys.argv)
 _count = 0
 
 
 def _write_state():
+    """Written once, before anyone reads it: replacing a file that the `c4d` command happens
+    to have open fails on Windows."""
     tmp = STATE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(dict(_info, token=_token), f)
+        json.dump({"pid": _info["pid"], "port": _info["port"], "token": _token}, f)
     os.replace(tmp, STATE)
 
 
 def _run(job):
-    """Execute one piece of Python on the main thread and collect what it printed."""
+    """Execute one piece of Python on the main thread. What it printed is collected in
+    job["out"]; _finish() puts everything back and sends the answer."""
     global _count
     _count += 1
     name = job.get("file") or "<c4d run %d>" % _count
     code = job["code"]
-    if not job.get("file"):   # lets a traceback show the source lines of code that is not in a file
-        linecache.cache[name] = (len(code), None, code.splitlines(True), name)
-    out = io.StringIO()
-    old = sys.stdout, sys.stderr, sys.argv
-    sys.stdout = sys.stderr = out
+    # lets a traceback show the source lines, also of code that is not in a file, and the
+    # lines as they were sent rather than an older copy Python may remember
+    linecache.cache[name] = (len(code), None, code.splitlines(True), name)
+    job["out"] = io.StringIO()
+    reply = job["reply"] = {"ok": True}
+    sys.stdout = sys.stderr = job["out"]
     sys.argv = [name] + list(job.get("args") or [])
     _scope.update(c4d=c4d, doc=c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
-    _now.update(since=time.time(), what=name, thread=threading.get_ident())
     t = time.perf_counter()
-    reply = {"ok": True}
     try:
-        try:
-            exec(compile(code, name, "exec"), _scope)
-        except SystemExit as e:
-            reply["ok"] = e.code in (None, 0)
-            reply["err"] = "" if reply["ok"] else "script exited with code %r\n" % (e.code,)
-        except KeyboardInterrupt:
-            reply["ok"] = False
-            reply["cancelled"] = True
-            reply["err"] = "cancelled\n"
-        except Exception as e:
-            reply["ok"] = False
-            reply["err"] = "".join(traceback.format_exception(type(e), e, e.__traceback__.tb_next))
-    finally:
-        _now["since"] = None
-        sys.stdout, sys.stderr, sys.argv = old
-    reply["out"] = out.getvalue()
+        with _lock:
+            _now.update(id=job.get("id"), since=time.time(), what=name, thread=threading.get_ident(), cancel=False)
+        exec(compile(code, name, "exec"), _scope)
+    except SystemExit as e:
+        reply["ok"] = e.code in (None, 0)
+        reply["err"] = "" if reply["ok"] else "script exited with code %r\n" % (e.code,)
+    except KeyboardInterrupt:
+        reply.update(ok=False, cancelled=True, err="cancelled\n")
+    except Exception as e:
+        reply["ok"] = False
+        reply["err"] = "".join(traceback.format_exception(type(e), e, e.__traceback__.tb_next))
     reply["ms"] = round((time.perf_counter() - t) * 1000, 2)
-    return reply
+
+
+def _finish(job):
+    """Put everything back after a job and send its answer. Safe to run twice: a cancel can
+    land anywhere, also in here, and then the loop simply calls it again."""
+    with _lock:
+        _now.update(id=None, since=None, cancel=False)
+    sys.stdout, sys.stderr = _real[0], _real[1]
+    sys.argv = list(_real[2])
+    reply = job.get("reply") or {"ok": False, "cancelled": True, "err": "cancelled\n"}
+    if "out" not in reply:
+        reply["out"] = job["out"].getvalue() if job.get("out") else ""
+    job["reply"] = reply
+    job["done"].set()
 
 
 def _reset():
@@ -100,52 +114,97 @@ def _reset():
 
 
 def _loop():
-    """Main thread. Keeps Cinema 4D alive and runs the jobs."""
+    """Main thread. Keeps Cinema 4D alive and runs the jobs, one after another."""
+    global _closing
     _info["ready"] = True
     _info["startup_s"] = round(time.time() - T0, 1)
-    _write_state()
     last = time.time()
+    job = None
     while True:
-        job = None
         try:
+            if job is not None:
+                _finish(job)
+                job = None
+                last = time.time()
             try:
-                job = _jobs.get(timeout=2)
+                nxt = _jobs.get(timeout=2)
             except queue.Empty:
                 if IDLE and time.time() - last > IDLE:
                     break
                 continue
-            if job["op"] == "quit":
-                job["reply"] = {"ok": True, "out": ""}
-                job["done"].set()
+            with _lock:
+                _waiting.pop(nxt.get("id"), None)
+            if nxt.get("skip"):          # cancelled while it was waiting; already answered
+                continue
+            if nxt["op"] == "quit":
+                nxt["reply"] = {"ok": True, "out": ""}
+                nxt["done"].set()
                 break
-            job["reply"] = _reset() if job["op"] == "reset" else _run(job)
-            job["done"].set()
-            last = time.time()
-        except KeyboardInterrupt:   # a cancel that arrived just after its job had ended
-            if job is not None and not job["done"].is_set():
-                job["reply"] = {"ok": False, "cancelled": True, "err": "cancelled\n", "out": ""}
-                job["done"].set()
+            job = nxt
+            if job["op"] == "reset":
+                job["reply"] = _reset()
+            else:
+                _run(job)
+        except KeyboardInterrupt:        # a cancel that landed just outside its job
+            continue
+    # shutting down: no new jobs, and tell the ones that slipped in to try again
+    with _lock:
+        _closing = True
+        _info["ready"] = False
+    while True:
+        try:
+            late = _jobs.get_nowait()
+        except queue.Empty:
+            break
+        late["reply"] = dict(_SHUTTING_DOWN)
+        late["done"].set()
     try:
         os.remove(STATE)
     except OSError:
         pass
 
 
+_SHUTTING_DOWN = {"ok": False, "retry": True, "out": "", "err": "the workbench is shutting down\n"}
+
+
 def _status():
-    busy = _now["since"]
-    return {"ok": True, "pid": _info["pid"], "c4d": _info["c4d"], "ready": _info["ready"],
-            "busy": busy is not None, "busy_s": round(time.time() - busy, 1) if busy else 0,
-            "what": _now["what"] if busy else "", "queued": _jobs.qsize(),
-            "up_s": round(time.time() - T0), "idle_min": IDLE / 60}
+    with _lock:
+        busy = _now["since"]
+        return {"ok": True, "pid": _info["pid"], "c4d": _info["c4d"], "ready": _info["ready"],
+                "busy": busy is not None, "busy_s": round(time.time() - busy, 1) if busy else 0,
+                "what": _now["what"] if busy else "", "queued": _jobs.qsize(),
+                "up_s": round(time.time() - T0), "idle_min": IDLE / 60}
 
 
-def _cancel():
-    """Raise KeyboardInterrupt inside the running job. Works between two Python steps, so it
-    cannot interrupt a single long call into Cinema 4D such as a render."""
-    if _now["since"] is None:
-        return {"ok": True, "cancelled": False}
-    ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(_now["thread"]), ctypes.py_object(KeyboardInterrupt))
-    return {"ok": True, "cancelled": True}
+def _cancel(req):
+    """Cancel one job: the one with the given id, or without an id whatever is running.
+    A running job gets a KeyboardInterrupt, which works between two Python steps; it cannot
+    interrupt a single long call into Cinema 4D. A job that is still waiting is dropped."""
+    jid = req.get("id")
+    with _lock:
+        if _now["since"] is not None and (jid is None or _now["id"] == jid):
+            _now["cancel"] = True
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(_now["thread"]), ctypes.py_object(KeyboardInterrupt))
+            return {"ok": True, "cancelled": True}
+        job = _waiting.pop(jid, None) if jid is not None else None
+        if job is not None:
+            job["skip"] = True
+            job["reply"] = {"ok": False, "cancelled": True, "out": "", "err": "cancelled before it started\n"}
+            job["done"].set()
+            return {"ok": True, "cancelled": True}
+    return {"ok": True, "cancelled": False}
+
+
+def _queue(req):
+    req["done"] = threading.Event()
+    with _lock:
+        if _closing:
+            return dict(_SHUTTING_DOWN)
+        if req.get("id") is not None:
+            _waiting[req["id"]] = req
+        _jobs.put(req)
+    req["done"].wait()
+    return req["reply"]
 
 
 def _client(conn):
@@ -158,12 +217,9 @@ def _client(conn):
             elif req.get("op") == "status":
                 reply = _status()
             elif req.get("op") == "cancel":
-                reply = _cancel()
+                reply = _cancel(req)
             elif req.get("op") in ("run", "reset", "quit"):
-                req["done"] = threading.Event()
-                _jobs.put(req)
-                req["done"].wait()
-                reply = req["reply"]
+                reply = _queue(req)
             else:
                 reply = {"ok": False, "err": "unknown request\n"}
             f.write((json.dumps(reply) + "\n").encode("utf-8"))

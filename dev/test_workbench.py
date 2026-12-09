@@ -41,6 +41,10 @@ def running():
 
 try:
     c4d("stop")
+    both = [subprocess.Popen(CLI + ["run", "-c", "import os; print(os.getpid())"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") for _ in range(2)]
+    pids = [b.communicate(timeout=300)[0].strip() for b in both]
+    check("two commands at the same moment start one workbench between them", pids[0].isdigit() and pids[0] == pids[1], " / ".join(pids))
+    c4d("stop")
     p = c4d("start")
     check("start", p.returncode == 0 and "ready" in p.stderr, "%.0fs" % p.seconds)
     p = c4d("start")
@@ -67,11 +71,20 @@ try:
             f.write("import sys\nprint(sys.argv[1:], __file__ == sys.argv[0])\n\ndef broken():\n    return 1 / 0\n\nif 'boom' in sys.argv:\n    broken()\n")
         p = c4d("run", script, "a", "--b")
         check("run a file with arguments", p.stdout.strip() == "['a', '--b'] True", p.stdout.strip())
+        with open(script, "r+b") as f:   # the same file saved the way Windows PowerShell 5 does, with a byte order mark
+            body = f.read()
+            f.seek(0)
+            f.write(b"\xef\xbb\xbf" + body)
+        p = c4d("run", script, "x")
+        check("a script that starts with a byte order mark runs", p.stdout.strip() == "['x'] True", p.stdout.strip() + p.stderr.strip()[-120:])
         p = c4d("run", script, "boom")
         check("an error gives exit code 1, the output so far and a traceback pointing into the file",
               p.returncode == 1 and "['boom']" in p.stdout and "ZeroDivisionError" in p.stderr
               and "line 5, in broken" in p.stderr and "return 1 / 0" in p.stderr and "c4dbridge" not in p.stderr,
               p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "")
+
+    p = c4d("run", "-c", "import sys; print(sys.argv[1:])", "--foo", "", "-c")
+    check("everything after the code goes to the script untouched", p.stdout.strip() == "['--foo', '', '-c']", p.stdout.strip() + p.stderr.strip()[-120:])
 
     p = c4d("run", "-t", "2", "-c", "print('began', flush=True)\nwhile True:\n    pass\n")
     check("a script that never ends is cancelled after the time limit, what it printed is kept",
@@ -85,6 +98,14 @@ try:
     check("status answers while a job is running", "busy" in p.stdout, p.stdout.splitlines()[VERSION == "2026"].strip())
     q = c4d("run", "-c", "print('queued job ran')")
     check("a second job waits its turn", q.stdout.strip() == "queued job ran" and slow.communicate()[0].strip() == "slow done")
+
+    # a job that gives up while it is still waiting must not touch the job in front of it
+    front = subprocess.Popen(CLI + ["run", "-c", "import time\nfor i in range(50): time.sleep(0.1)\nprint('front finished')"], stdout=subprocess.PIPE, encoding="utf-8")
+    time.sleep(1)
+    p = c4d("run", "-t", "1", "-c", "open(%r, 'w').close()" % os.path.join(OUT, "must_not_exist.txt"))
+    check("a waiting job that times out is dropped without disturbing the running one",
+          p.returncode == 124 and "before it started" in p.stderr and front.communicate()[0].strip() == "front finished"
+          and not os.path.exists(os.path.join(OUT, "must_not_exist.txt")), p.stderr.strip().splitlines()[-2] if p.stderr.strip() else "")
 
     state = json.load(open(os.path.join(HOME, "workbench-%s.json" % VERSION), encoding="utf-8"))
     with socket.create_connection(("127.0.0.1", state["port"]), timeout=5) as s:

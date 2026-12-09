@@ -16,6 +16,7 @@ of the same version that is open for normal work. Python standard library only.
 import argparse
 import ctypes
 import json
+import msvcrt
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from ctypes import wintypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -95,18 +97,23 @@ k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 QUERY, TERMINATE, SYNCHRONIZE, WAIT_TIMEOUT = 0x1000, 0x0001, 0x00100000, 258
 
 
+def creation_time(handle):
+    """Creation time of the process behind a handle, or None if it has ended completely.
+    Cinema 4D needs a few seconds to shut down after it has already set its exit code, so
+    the exit code is no use here."""
+    t = [wintypes.FILETIME() for _ in range(4)]
+    if k32.WaitForSingleObject(handle, 0) != WAIT_TIMEOUT or not k32.GetProcessTimes(handle, *[ctypes.byref(x) for x in t]):
+        return None
+    return (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+
+
 def created(pid):
-    """Creation time of a running process, or None when there is no such running process.
-    A process counts as running until Windows says it has ended completely: Cinema 4D
-    needs a few seconds to shut down after it has already set its exit code."""
+    """Creation time of a running process, or None when there is no such running process."""
     h = k32.OpenProcess(QUERY | SYNCHRONIZE, False, pid)
     if not h:
         return None
     try:
-        t = [wintypes.FILETIME() for _ in range(4)]
-        if k32.WaitForSingleObject(h, 0) != WAIT_TIMEOUT or not k32.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
-            return None
-        return (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+        return creation_time(h)
     finally:
         k32.CloseHandle(h)
 
@@ -114,22 +121,49 @@ def created(pid):
 def own_pid(version):
     """Process id of the workbench this tool started, if it is still running."""
     proc = read_json(path(version, "proc.json"))
-    if proc and created(proc["pid"]) == proc["created"]:
+    if proc and proc.get("created") is not None and created(proc["pid"]) == proc["created"]:
         return proc["pid"]
     return None
 
 
 def kill(version):
-    """End the workbench this tool started (and nothing else) and wait until it is gone."""
-    pid = own_pid(version)
-    if pid:
-        h = k32.OpenProcess(TERMINATE | SYNCHRONIZE, False, pid)
+    """End the workbench this tool started (and nothing else) and wait until it is gone.
+    The check that it is ours and the ending use the same handle, so the process id cannot
+    have passed to another program in between."""
+    proc = read_json(path(version, "proc.json"))
+    pid = None
+    if proc and proc.get("created") is not None:
+        h = k32.OpenProcess(QUERY | TERMINATE | SYNCHRONIZE, False, proc["pid"])
         if h:
-            k32.TerminateProcess(h, 1)
-            k32.WaitForSingleObject(h, 15000)
+            if creation_time(h) == proc["created"]:
+                pid = proc["pid"]
+                k32.TerminateProcess(h, 1)
+                k32.WaitForSingleObject(h, 15000)
             k32.CloseHandle(h)
     remove(path(version, "proc.json"), path(version, "json"))
     return pid
+
+
+class Locked(object):
+    """Only one `c4d` command at a time may decide to launch a workbench of a version."""
+
+    def __init__(self, version):
+        os.makedirs(HOME, exist_ok=True)
+        self.f = open(path(version, "lock"), "a+b")
+
+    def __enter__(self):
+        while True:
+            try:
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+                return self
+            except OSError:
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        self.f.seek(0)
+        msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+        self.f.close()
 
 
 # ---- talking to the workbench
@@ -193,54 +227,66 @@ def status(version):
 
 
 # ---- commands
+def launch(version, idle_min):
+    """Start Cinema 4D for the workbench. Returns an error text, or None when it is on its way."""
+    if not os.path.exists(exe(version)):
+        return "Cinema 4D %s is not installed at %s" % (version, exe(version))
+    prefs = prepare_prefs(version)
+    if not prefs:
+        return "no settings folder of Cinema 4D %s with a licence choice found; open Cinema 4D %s normally once" % (version, version)
+    remove(path(version, "json"), path(version, "proc.json"))
+    env = dict(os.environ, C4D_BRIDGE_STATE=path(version, "json"), C4D_BRIDGE_IDLE_MIN=str(idle_min))
+    args = [exe(version), "-nogui", "g_additionalModulePath=%s" % PLUGINS, "g_prefsPath=%s" % prefs]
+    flags = 0x08000000 | 0x00000200   # no console window, own process group
+    if os.path.exists(path(version, "log")):   # keep the log of the previous run, it may explain why it ended
+        os.replace(path(version, "log"), path(version, "log") + ".previous")
+    with open(path(version, "log"), "wb") as log:
+        try:      # 0x01000000: do not die together with the shell that ran this command
+            p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags | 0x01000000)
+        except OSError:
+            p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags)
+    born = created(p.pid)
+    if born is None:
+        return "Cinema 4D %s quit at once; see %s" % (version, path(version, "log"))
+    tmp = path(version, "proc.json") + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"pid": p.pid, "created": born, "version": version}, f)
+    os.replace(tmp, path(version, "proc.json"))
+    return None
+
+
 def start(version, idle_min=60, quiet=False):
-    pid = own_pid(version)
-    if pid:
-        s = status(version)
-        if s and s["ready"]:
-            if not quiet:
-                say("workbench %s is already running (pid %d)" % (version, pid))
-            return 0
-    else:
-        if not os.path.exists(exe(version)):
-            say("Cinema 4D %s is not installed at %s" % (version, exe(version)))
-            return 1
-        os.makedirs(HOME, exist_ok=True)
-        prefs = prepare_prefs(version)
-        if not prefs:
-            say("no settings folder of Cinema 4D %s with a licence choice found; open Cinema 4D %s normally once" % (version, version))
-            return 1
-        remove(path(version, "json"), path(version, "proc.json"))
-        env = dict(os.environ, C4D_BRIDGE_STATE=path(version, "json"), C4D_BRIDGE_IDLE_MIN=str(idle_min))
-        args = [exe(version), "-nogui", "g_additionalModulePath=%s" % PLUGINS, "g_prefsPath=%s" % prefs]
-        flags = 0x08000000 | 0x00000200   # no console window, own process group
-        with open(path(version, "log"), "wb") as log:
-            try:      # 0x01000000: do not die together with the shell that ran this command
-                p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags | 0x01000000)
-            except OSError:
-                p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags)
-        pid = p.pid
-        with open(path(version, "proc.json"), "w", encoding="utf-8") as f:
-            json.dump({"pid": pid, "created": created(pid), "version": version}, f)
     t = time.time()
+    launched = False
     while time.time() - t < 240:
-        if not own_pid(version):
-            say("Cinema 4D %s quit while starting; see %s" % (version, path(version, "log")))
-            remove(path(version, "proc.json"), path(version, "json"))
-            return 1
+        pid = own_pid(version)
+        if not pid:
+            if launched:
+                say("Cinema 4D %s quit while starting; see %s" % (version, path(version, "log")))
+                remove(path(version, "proc.json"), path(version, "json"))
+                return 1
+            with Locked(version):
+                if not own_pid(version):   # nobody else launched one while this command waited
+                    problem = launch(version, idle_min)
+                    if problem:
+                        say(problem)
+                        return 1
+                    launched = True
+            continue
         s = status(version)
         if s and s["ready"]:
             if not quiet:
-                say("workbench %s ready (pid %d, %.0fs)" % (version, pid, time.time() - t))
+                say("workbench %s ready (pid %d, %.0fs)" % (version, pid, time.time() - t) if launched
+                    else "workbench %s is already running (pid %d)" % (version, pid))
             return 0
-        if time.time() - t > 45:
+        if launched and time.time() - t > 45:
             with open(path(version, "log"), "rb") as f:
                 waiting_for_licence = b"Please select:" in f.read()[-300:]
             if waiting_for_licence:
                 kill(version)
                 say("Cinema 4D %s asked for a licence instead of starting; see %s" % (version, path(version, "log")))
                 return 1
-        time.sleep(0.3)
+        time.sleep(0.3)   # starting up, or an old one that is on its way out
     say("workbench %s did not get ready in 240s; see %s" % (version, path(version, "log")))
     return 1
 
@@ -291,53 +337,86 @@ def emit(reply):
     return 0 if reply.get("ok") else 1
 
 
-def run(version, a):
-    if a.code is not None:
-        request = {"code": a.code, "args": ([a.target] if a.target else []) + a.args}
-    elif a.target in (None, "-"):
-        request = {"code": sys.stdin.buffer.read().decode("utf-8"), "args": a.args}
-    else:
-        file = os.path.abspath(a.target)
-        with open(file, encoding="utf-8") as f:
-            request = {"code": f.read(), "file": file, "args": a.args}
-    request["op"] = "run"
-    if start(version, quiet=True):
-        return 1
+def parse_run(args):
+    """c4d run [-t SECONDS] (-c CODE | FILE | -) [arguments for the script, taken as they are]"""
+    code, timeout, i = None, 300.0, 0
+    while i + 1 < len(args):
+        if args[i] in ("-t", "--timeout"):
+            timeout = float(args[i + 1])
+            i += 2
+        elif args[i] == "-c":
+            code = args[i + 1]
+            i += 2
+            break
+        else:
+            break
+    rest = args[i:]
+    if code is not None:
+        return {"code": code, "args": rest}, timeout
+    if not rest or rest[0] == "-":
+        return {"code": sys.stdin.buffer.read().decode("utf-8-sig"), "args": rest[1:]}, timeout
+    file = os.path.abspath(rest[0])
+    with open(file, encoding="utf-8-sig") as f:
+        return {"code": f.read(), "file": file, "args": rest[1:]}, timeout
+
+
+def run(version, args):
+    if args[:1] in (["-h"], ["--help"]):
+        print(parse_run.__doc__)
+        return 0
+    request, timeout = parse_run(args)
+    request.update(op="run", id=uuid.uuid4().hex)
     gone = "workbench %s went away while running the job; see %s" % (version, path(version, "log"))
-    try:
-        sock, token = connect(version)
-    except NotRunning:
-        say(gone)
-        return 1
-    with sock:
-        send(sock, token, request)
-        buf = bytearray()
+    for attempt in (1, 2):
+        if start(version, quiet=True):
+            return 1
         try:
-            reply = receive(sock, buf, a.timeout)
+            sock, token = connect(version)
+        except NotRunning:
+            say(gone)
+            return 1
+        with sock:
+            buf = bytearray()
+            try:
+                send(sock, token, request)
+                reply = receive(sock, buf, timeout)
+            except socket.timeout:
+                return give_up(version, request["id"], sock, buf, timeout, gone)
+            except OSError:
+                reply = None
+        if reply is None:
+            say(gone)
+            return 1
+        if not reply.get("retry") or attempt == 2:
+            return emit(reply)
+        time.sleep(0.5)   # it was just shutting down (idle for too long): start a new one
+
+
+def give_up(version, job_id, sock, buf, timeout, gone):
+    """The job took too long. Cancel it (this job only), keep listening so that what it
+    printed is not lost, and say how it ended."""
+    say("no answer after %gs, cancelling" % timeout)
+    for _ in range(10):
+        try:
+            ask(version, {"op": "cancel", "id": job_id})
         except socket.timeout:
-            # too slow: interrupt it, and keep listening so that what it printed so far is not lost
-            say("no answer after %gs, cancelling" % a.timeout)
-            reply = None
-            for _ in range(10):
-                try:
-                    ask(version, {"op": "cancel"})
-                    reply = receive(sock, buf, 1)
-                    break
-                except socket.timeout:
-                    continue
-                except (NotRunning, OSError):
-                    break
-            if reply is None:
-                say("the job is inside a single long Cinema 4D call and cannot be interrupted. "
-                    "Wait for it (c4d status) or give it up with: c4d -V %s restart" % version)
-                return EXIT_STUCK
-            emit(reply)
-            say("the workbench is fine and keeps its state")
-            return EXIT_TIMEOUT
-    if reply is None:
-        say(gone)
-        return 1
-    return emit(reply)
+            pass
+        except (NotRunning, OSError):
+            say(gone)
+            return 1
+        try:
+            reply = receive(sock, buf, 1)
+        except socket.timeout:
+            continue
+        if reply is None:
+            say(gone)
+            return 1
+        emit(reply)
+        say("the workbench is fine and keeps its state")
+        return EXIT_TIMEOUT
+    say("the job is inside a single long Cinema 4D call and cannot be interrupted. "
+        "Wait for it (c4d status) or give it up with: c4d -V %s restart" % version)
+    return EXIT_STUCK
 
 
 def simple(version, op):
@@ -380,12 +459,14 @@ def main():
     sub.add_parser("cancel")
     p = sub.add_parser("log")
     p.add_argument("-n", type=int, default=40)
-    p = sub.add_parser("run")
-    p.add_argument("-c", dest="code", help="code to run")
-    p.add_argument("-t", "--timeout", type=float, default=300, help="seconds to wait for the job (default 300)")
-    p.add_argument("target", nargs="?", help="script file, or - for standard input")
-    p.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the script (sys.argv)")
-    a = ap.parse_args()
+    sub.add_parser("run", add_help=False, help="[-t SECONDS] (-c CODE | FILE | -) [script arguments]")
+    argv, run_args = sys.argv[1:], []
+    i = 0
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] in ("-V", "--version") else 1
+    if argv[i:i + 1] == ["run"]:   # what follows is for the script, not for this tool
+        argv, run_args = argv[:i + 1], argv[i + 1:]
+    a = ap.parse_args(argv)
 
     version = a.version
     if not version:   # without -V: the one workbench that is running, else the default
@@ -403,7 +484,7 @@ def main():
     if a.cmd == "log":
         return log(version, a.n)
     if a.cmd == "run":
-        return run(version, a)
+        return run(version, run_args)
     return simple(version, a.cmd)
 
 
