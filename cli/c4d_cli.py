@@ -554,8 +554,9 @@ def tool(version, a):
     return run_request(version, {"code": code, "args": args, "private": True, "label": label}, timeout)
 
 
-def pull(version):
-    """Copy the scene that is open in the user's Cinema 4D into the workbench of the same version."""
+def pull(version, show=True):
+    """Copy the scene that is open in the user's Cinema 4D into the workbench of the same version.
+    `show`: print a summary of it."""
     global LIVE
     LIVE = pick_live(version)
     if not LIVE:
@@ -570,7 +571,7 @@ def pull(version):
     version, LIVE = LIVE["version"], None
     code = ("import sys\ndoc = bridge.open(sys.argv[1])\n"
             "if sys.argv[2]: doc.SetDocumentPath(sys.argv[2])   # so that textures next to the original are found\n"
-            "doc.SetDocumentName(sys.argv[3])\nprint(bridge.scene(limit=40))")
+            "doc.SetDocumentName(sys.argv[3])\n" + ("print(bridge.scene(limit=40))" if show else ""))
     return run_request(version, {"code": code, "args": [reply["path"], reply.get("folder") or "", reply["name"]], "private": True}, 300)
 
 
@@ -679,6 +680,13 @@ def main():
     global LIVE
     if a.cmd == "pull":
         return pull(a.version)
+    if a.live and a.cmd == "render":
+        # the user's Cinema 4D does not render (it would freeze for them): copy its scene into the
+        # workbench of the same version and render it there
+        state = pick_live(a.version)
+        if not state:
+            return 1
+        return pull(state["version"], show=False) or tool(state["version"], a)
     if a.cmd in ("install", "uninstall"):
         return install(a.version or DEFAULT_VERSION, a.cmd == "install")
     if a.live:

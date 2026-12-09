@@ -188,6 +188,13 @@ bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
 
     p = c4d("pull", timeout=400)
     check("pull copies the open scene into the workbench", p.returncode == 0 and "Cone [Cone]" in p.stdout, p.stderr.strip()[-200:])
+
+    file = os.path.join(OUT, "live_render_%s.png" % VERSION)
+    if os.path.exists(file):
+        os.remove(file)
+    p = live("render", file, "--size", "320x180", "--samples", "30", timeout=400)
+    check("render on --live copies the open scene into the workbench and renders it there",
+          p.returncode == 0 and os.path.exists(file) and os.path.getsize(file) > 3000, "%.1fs  %s" % (p.seconds, p.stderr.strip()[-200:]))
     c4d("stop")
 
     live("run", "-c", "d = c4d.documents.BaseDocument(); c4d.documents.InsertBaseDocument(d); c4d.documents.SetActiveDocument(d)")
