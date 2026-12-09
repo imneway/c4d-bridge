@@ -43,7 +43,10 @@ def walk(node, depth=0):
 
 
 def _num(x):
-    return ("%.2f" % x).rstrip("0").rstrip(".").replace("-0", "0") if abs(x) < 1e7 else "%g" % x
+    if abs(x) >= 1e7:
+        return "%g" % x
+    text = ("%.2f" % x).rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
 
 
 def _vec(v):
@@ -130,13 +133,12 @@ def scene(doc=None, limit=200):
 
     mats = doc.GetMaterials()
     out.append("materials: %d" % len(mats))
-    users = {}
+    users = [[] for mat in mats]   # by position, not by name: two materials can share a name
     for obj, depth in objects:
         for tag in obj.GetTags():
-            if tag.GetType() == c4d.Ttexture and tag[c4d.TEXTURETAG_MATERIAL]:
-                users.setdefault(tag[c4d.TEXTURETAG_MATERIAL].GetName(), []).append(obj.GetName())
-    for mat in mats[:limit]:
-        used = users.get(mat.GetName(), [])
+            if tag.GetType() == c4d.Ttexture and tag[c4d.TEXTURETAG_MATERIAL] in mats:
+                users[mats.index(tag[c4d.TEXTURETAG_MATERIAL])].append(obj.GetName())
+    for mat, used in list(zip(mats, users))[:limit]:
         out.append("  %s [%s]%s" % (mat.GetName(), mat.GetTypeName(),
                                     "  on: " + ", ".join(used[:6]) + (" ..." if len(used) > 6 else "") if used else "  (not used)"))
     return "\n".join(out)
@@ -166,7 +168,6 @@ def find(name, doc=None):
         for tag in (obj.GetTags() if obj else []):
             if tag_name.lower() in tag.GetTypeName().lower() or tag_name.lower() in tag.GetName().lower():
                 return tag
-        return None
     return doc.SearchObject(name) or doc.SearchMaterial(name)
 
 
@@ -180,9 +181,10 @@ def describe(node, find=None):
     rows = []
     for bc, did, grp in node.GetDescription(c4d.DESCFLAGS_DESC_NONE):
         label = bc[c4d.DESC_NAME]
-        if not label or did[0].dtype in (c4d.DTYPE_GROUP, c4d.DTYPE_SEPARATOR, c4d.DTYPE_BUTTON):
+        levels = [did[i] for i in range(did.GetDepth())]
+        if not label or not levels or levels[-1].dtype in (c4d.DTYPE_GROUP, c4d.DTYPE_SEPARATOR, c4d.DTYPE_BUTTON):
             continue
-        pid = did[0].id
+        pid = ",".join(str(level.id) for level in levels)   # user data is "700,1": node[700, 1]
         try:
             value = node[did]
         except Exception:
@@ -202,7 +204,7 @@ def describe(node, find=None):
             if len(names) <= 16:
                 text += "   choices: " + ", ".join("%s=%s" % (i, v) for i, v in names)
         ident = bc[c4d.DESC_IDENT]
-        rows.append("  %-6d %-34s %s%s" % (pid, label, text, "   {%s}" % ident if ident else ""))
+        rows.append("  %-6s %-34s %s%s" % (pid, label, text, "   {%s}" % ident if ident else ""))
     if find:
         rows = [r for r in rows if find.lower() in r.lower()]
     inner = shaders(node) if isinstance(node, c4d.BaseList2D) and not isinstance(node, c4d.documents.BaseDocument) else []
@@ -237,22 +239,14 @@ def render(path, size=None, samples=None, engine="octane", doc=None):
     fmt = FORMATS.get(os.path.splitext(path)[1].lower())
     if fmt is None:
         raise ValueError("unsupported picture type %r; use .png, .jpg or .tif" % os.path.splitext(path)[1])
-    if engine == "viewport":
-        # drawn from a throw-away copy of the document, see _viewport_copy()
-        target, old = _viewport_copy(doc), None
-        rd = target.GetActiveRenderData()
-        if not VIEWPORT_WORKS:
-            engine = "standard"
-    else:
-        # RenderDocument takes the engine's own settings from the document's current render
-        # setting, so work on a copy that is made current for the duration of the render
-        target, old = doc, doc.GetActiveRenderData()
-        rd = old.GetClone()
-        doc.InsertRenderData(rd)
-        doc.SetActiveRenderData(rd)
+    if size and (int(size[0]) < 1 or int(size[1]) < 1):
+        raise ValueError("size must be (width, height), both at least 1; got %r" % (size,))
+    quick = engine == "viewport"
+    if quick and not VIEWPORT_WORKS:
+        engine = "standard"
     stopper = _Stopper()
     state = {"stop": False, "last": 0.0}
-    _host["progress"](0.0)   # from here on a cancel is ours to notice, see progress()
+    target, old, rd = doc, None, None
 
     def progress(fraction, kind):
         try:
@@ -268,6 +262,18 @@ def render(path, size=None, samples=None, engine="octane", doc=None):
             stopper.End(False)
 
     try:
+        _host["progress"](0.0)   # from here on a cancel is ours to notice: it only sets a flag
+        if quick:
+            # drawn from a throw-away copy of the document, see _viewport_copy()
+            target = _viewport_copy(doc)
+            rd = target.GetActiveRenderData()
+        else:
+            # RenderDocument takes the engine's own settings from the document's current
+            # render setting, so work on a copy that is made current while the render runs
+            old = doc.GetActiveRenderData()
+            rd = old.GetClone()
+            doc.InsertRenderData(rd)
+            doc.SetActiveRenderData(rd)
         rd[c4d.RDATA_RENDERENGINE] = ENGINES[engine]
         if engine == "octane":
             vp = videopost(rd, OCTANE, create=True)
@@ -276,6 +282,7 @@ def render(path, size=None, samples=None, engine="octane", doc=None):
                     if bc[c4d.DESC_NAME] in ("Max. samples", "Max samples"):   # one per kernel
                         vp[did[0].id] = int(samples)
         if size:
+            rd[c4d.RDATA_LOCKRATIO] = False   # or setting the width would change the height
             rd[c4d.RDATA_XRES], rd[c4d.RDATA_YRES] = float(size[0]), float(size[1])
             rd[c4d.RDATA_FILMASPECT] = float(size[0]) / float(size[1])
         w, h = int(rd[c4d.RDATA_XRES]), int(rd[c4d.RDATA_YRES])
@@ -283,21 +290,24 @@ def render(path, size=None, samples=None, engine="octane", doc=None):
         if bmp.Init(w, h, 24) != c4d.IMAGERESULT_OK:
             raise MemoryError("no memory for a %dx%d picture" % (w, h))
         target.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
-        stopper.Start()
-        t = time.time()
         flags = c4d.RENDERFLAGS_EXTERNAL
-        if old is None:   # the copy made for the quick picture needs no second copy
+        if quick:   # the copy made for the quick picture needs no second copy
             flags |= c4d.RENDERFLAGS_NODOCUMENTCLONE
-        result = c4d.documents.RenderDocument(target, rd.GetDataInstance(), bmp, flags, th=stopper.Get(), prog=progress)
-        seconds = time.time() - t
+        result = c4d.RENDERRESULT_USERBREAK
+        if not _host["cancel"]():
+            stopper.Start()
+            t = time.time()
+            result = c4d.documents.RenderDocument(target, rd.GetDataInstance(), bmp, flags, th=stopper.Get(), prog=progress)
+            seconds = time.time() - t
     finally:
         stopper.End(True)   # wait for it: Cinema 4D complains when a running thread is thrown away
         if old is not None:
             doc.SetActiveRenderData(old)
             rd.Remove()
         # the copy for the quick picture is simply dropped; KillDocument on it crashes Cinema 4D 2026
-        _host["progress"](None)
-    if state["stop"] or result == c4d.RENDERRESULT_USERBREAK:
+        cancelled = _host["cancel"]()
+        _host["progress"](None)   # from here on a cancel interrupts the script again
+    if state["stop"] or cancelled or result == c4d.RENDERRESULT_USERBREAK:
         raise KeyboardInterrupt()
     if result != c4d.RENDERRESULT_OK:
         raise RuntimeError("render failed, Cinema 4D result code %s" % result)

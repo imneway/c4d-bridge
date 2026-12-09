@@ -46,18 +46,22 @@ def colours(file):
 
 
 BUILD = '''
-floor = c4d.BaseObject(c4d.Oplane); floor.SetName("Floor"); floor[c4d.PRIM_PLANE_WIDTH] = 2000; floor[c4d.PRIM_PLANE_HEIGHT] = 2000; doc.InsertObject(floor)
+floor = c4d.BaseObject(c4d.Oplane); floor.SetName("Floor"); floor[c4d.PRIM_PLANE_WIDTH] = 2000; floor[c4d.PRIM_PLANE_HEIGHT] = 2000; floor.SetAbsPos(c4d.Vector(0, -0.5, 0)); doc.InsertObject(floor)
 group = c4d.BaseObject(c4d.Onull); group.SetName("Group"); doc.InsertObject(group)
 ball = c4d.BaseObject(c4d.Osphere); ball.SetName("Ball"); ball.SetAbsPos(c4d.Vector(-130, 100, 0)); ball.InsertUnder(group)
 box = c4d.BaseObject(c4d.Ocube); box.SetName("Box"); box.SetAbsPos(c4d.Vector(130, 100, 0)); box.SetAbsRot(c4d.Vector(0.5, 0, 0)); box.InsertUnder(group)
 mat = c4d.BaseMaterial(1029501); mat.SetName("Paint"); doc.InsertMaterial(mat)
 tag = ball.MakeTag(c4d.Ttexture); tag[c4d.TEXTURETAG_MATERIAL] = mat
+spare = c4d.BaseMaterial(1029501); doc.InsertMaterial(spare, mat); spare.SetName("Paint")   # same name, used by nothing
+gold = c4d.BaseMaterial(c4d.Mmaterial); gold.SetName("Metal:Gold"); doc.InsertMaterial(gold, spare)
+bc = c4d.GetCustomDataTypeDefault(c4d.DTYPE_REAL); bc[c4d.DESC_NAME] = "Wobble"; box[box.AddUserData(bc)] = 0.25
 sky = c4d.BaseObject(c4d.Osky); sky.SetName("Sky"); doc.InsertObject(sky)
 cam = c4d.BaseObject(c4d.Ocamera); cam.SetName("Cam"); cam.SetAbsPos(c4d.Vector(0, 260, -900)); cam.SetAbsRot(c4d.Vector(0, -0.18, 0)); doc.InsertObject(cam)
 doc.GetRenderBaseDraw().SetSceneCamera(cam)
 doc.SetActiveObject(box)
 lamp = c4d.BaseObject(c4d.Olight); lamp.SetName("Lamp"); lamp.SetAbsPos(c4d.Vector(300, 500, -300)); doc.InsertObject(lamp)
-rd = doc.GetActiveRenderData(); rd.SetName("Mine"); rd[c4d.RDATA_XRES] = 800.0; rd[c4d.RDATA_YRES] = 450.0
+rd = doc.GetActiveRenderData(); rd.SetName("Mine"); rd[c4d.RDATA_XRES] = 800.0; rd[c4d.RDATA_YRES] = 450.0; rd[c4d.RDATA_LOCKRATIO] = True
+r = 150.0
 '''
 
 try:
@@ -69,7 +73,8 @@ try:
     text = p.stdout
     check("scene lists the tree, the material and its user, the camera and the selection",
           all(s in text for s in ("objects: 7", "\n  Group [Null]\n    Box [Cube]", "pos (130, 100, 0)", "rot (28.65, 0, 0) deg",
-                                  "tags: Material:Paint", "Paint [Octane Material]  on: Ball", "camera: Cam at (0, 260, -900)", "SELECTED",
+                                  "tags: Material:Paint", "Paint [Octane Material]  on: Ball\n  Paint [Octane Material]  (not used)", "camera: Cam at (0, 260, -900)", "SELECTED",
+                                  "Floor [Plane]  pos (0, -0.5, 0)", "materials: 3",
                                   "800x450", 'setting "Mine"')), "%d lines" % len(text.splitlines()))
 
     p = c4d("describe", "Box", "--find", "size")
@@ -80,6 +85,10 @@ try:
     check("describe reaches a tag as Object:Tag", "Projection" in p.stdout, p.stdout.strip().splitlines()[0])
     p = c4d("describe", "render", "--find", "width")
     check("describe reaches the render setting", "800" in p.stdout)
+    p = c4d("describe", "Box", "--find", "wobble")
+    check("describe gives user data its two-part id", "700,1" in p.stdout and "0.25" in p.stdout, p.stdout.strip().splitlines()[-1].strip())
+    p = c4d("describe", "Metal:Gold", "--find", "name")
+    check("describe finds a material that has a colon in its name", p.stdout.startswith("Metal:Gold ["))
     p = c4d("describe", "Nobody")
     check("describe says so when nothing has that name", "nothing by that name" in p.stdout)
 
@@ -126,6 +135,9 @@ try:
     check("a render that exceeds its time limit is stopped, the workbench stays usable",
           p.returncode == 124 and p.seconds < 9 and c4d("run", "-c", "print(len(doc.GetObjects()))").stdout.strip() == "5", "%.1fs" % p.seconds)
 
+    p = c4d("run", "-c", "print(r, 'json' in dir())")   # shot and render use both names themselves
+    check("the built-in commands leave the script's variables alone", p.stdout.split() == ["150.0", "False"], p.stdout.strip())
+
     file = out("tools_scene_%s.c4d" % VERSION)
     p = c4d("save", file)
     c4d("reset")
@@ -134,6 +146,11 @@ try:
     back = c4d("scene").stdout
     check("save, reset and open bring the scene back", p.returncode == 0 and "objects: 0" in empty and q.returncode == 0
           and "objects: 7" in back and "Paint [Octane Material]  on: Ball" in back and os.path.basename(file) in back)
+
+    p = c4d("shot", out("tools_bad.png"), "--size", "640")
+    q = c4d("run", "-c", "bridge.shot(r'%s', size=(640, 0))" % out("tools_bad.png"))
+    check("a size that makes no sense is refused with a clear message", p.returncode == 2 and "WIDTHxHEIGHT" in p.stderr
+          and q.returncode == 1 and "size must be" in q.stderr)
 
     p = c4d("render", out("tools_bad.gif"))
     check("an unsupported picture type is refused with a clear message", p.returncode == 1 and "unsupported picture type" in p.stderr)

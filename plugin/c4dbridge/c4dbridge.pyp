@@ -45,7 +45,12 @@ if ACTIVE:   # the helpers scripts can use; they report render progress and see 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import bridge
     bridge._host["cancel"] = lambda: _now["cancel"]
-    bridge._host["progress"] = lambda fraction: _now.__setitem__("progress", fraction)
+    bridge._host["progress"] = lambda fraction: _progress(fraction)
+
+
+def _progress(fraction):
+    with _lock:   # _cancel() decides by this value how to stop the job
+        _now["progress"] = fraction
 
 
 def _write_state():
@@ -71,12 +76,14 @@ def _run(job):
     reply = job["reply"] = {"ok": True}
     sys.stdout = sys.stderr = job["out"]
     sys.argv = [name] + list(job.get("args") or [])
-    _scope.update(c4d=c4d, bridge=bridge, doc=c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
+    # "private": the built-in commands (c4d scene, c4d shot ...) must not leave variables behind
+    scope = {} if job.get("private") else _scope
+    scope.update(c4d=c4d, bridge=bridge, doc=c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
     t = time.perf_counter()
     try:
         with _lock:
             _now.update(id=job.get("id"), since=time.time(), what=name, thread=threading.get_ident(), cancel=False, progress=None)
-        exec(compile(code, name, "exec"), _scope)
+        exec(compile(code, name, "exec"), scope)
     except SystemExit as e:
         reply["ok"] = e.code in (None, 0)
         reply["err"] = "" if reply["ok"] else "script exited with code %r\n" % (e.code,)

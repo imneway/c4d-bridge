@@ -16,7 +16,7 @@ open in the background and runs the Python sent to it.
     c4d open file.c4d                load a file and make it the active document
     c4d save file.c4d                save the active document
 
-Inside scripts the same helpers are available as `bridge` (see plugin\c4dbridge\bridge.py).
+Inside scripts the same helpers are available as `bridge` (see plugin/c4dbridge/bridge.py).
 
 Add -V 2026 (before the command) to pick the Cinema 4D version; the default is 2025.
 
@@ -435,12 +435,17 @@ def give_up(version, job_id, sock, buf, timeout, gone):
 
 
 def size(text):
-    w, h = text.lower().split("x")
-    return int(w), int(h)
+    try:
+        w, h = [int(n) for n in text.lower().split("x")]
+    except ValueError:
+        w = h = 0
+    if w < 1 or h < 1:
+        raise argparse.ArgumentTypeError("%r is not WIDTHxHEIGHT, e.g. 1280x720" % text)
+    return w, h
 
 
 def tool(version, a):
-    """The commands that are one call to a helper in plugin\c4dbridge\bridge.py."""
+    """The commands that are one call to a helper in plugin/c4dbridge/bridge.py."""
     timeout = 120
     if a.cmd == "scene":
         code, args = "print(bridge.scene())", []
@@ -448,7 +453,7 @@ def tool(version, a):
         code = "import sys, json\nprint(bridge.describe(bridge.find(sys.argv[1]), find=json.loads(sys.argv[2])))"
         args = [a.name, json.dumps(a.find)]
     elif a.cmd in ("shot", "render"):
-        options = {"size": size(a.size) if a.size else None}
+        options = {"size": a.size}
         if a.cmd == "render":
             options.update(samples=a.samples, engine=a.engine)
             timeout = a.timeout
@@ -458,7 +463,7 @@ def tool(version, a):
     else:   # open, save
         code = "import sys\nprint(bridge.%s(sys.argv[1]))" % a.cmd
         args = [os.path.abspath(a.file)]
-    return run_request(version, {"code": code, "args": args}, timeout)
+    return run_request(version, {"code": code, "args": args, "private": True}, timeout)
 
 
 def simple(version, op):
@@ -509,7 +514,7 @@ def main():
     for name in ("shot", "render"):
         p = sub.add_parser(name)
         p.add_argument("file", help="picture to write: .png, .jpg or .tif")
-        p.add_argument("--size", help="WIDTHxHEIGHT, e.g. 1280x720")
+        p.add_argument("--size", type=size, help="WIDTHxHEIGHT, e.g. 1280x720")
         if name == "render":
             p.add_argument("--samples", type=int, help="Octane max. samples")
             p.add_argument("--engine", choices=("octane", "viewport", "standard"), default="octane")
