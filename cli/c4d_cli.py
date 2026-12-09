@@ -531,6 +531,11 @@ def size(text):
 
 def tool(version, a):
     """The commands that are one call to a helper in plugin/c4dbridge/bridge.py."""
+    code, args, timeout, label = tool_request(a)
+    return run_request(version, {"code": code, "args": args, "private": True, "label": label}, timeout)
+
+
+def tool_request(a):
     timeout = 120
     if a.cmd == "scene":
         code, args = "print(bridge.scene())", []
@@ -551,12 +556,13 @@ def tool(version, a):
         code = "import sys\nprint(bridge.%s(sys.argv[1]))" % a.cmd
         args = [os.path.abspath(a.file)]
     label = " ".join([a.cmd] + ([a.name] if a.cmd == "describe" else []))
-    return run_request(version, {"code": code, "args": args, "private": True, "label": label}, timeout)
+    return code, args, timeout, label
 
 
-def pull(version, show=True):
-    """Copy the scene that is open in the user's Cinema 4D into the workbench of the same version.
-    `show`: print a summary of it."""
+def pull(version, then=None):
+    """Copy the scene that is open in the user's Cinema 4D into the workbench of the same version
+    and print a summary of it; or, with `then` (code, args, timeout, label from tool_request),
+    run that on it instead, in the same request so that nothing can come in between."""
     global LIVE
     LIVE = pick_live(version)
     if not LIVE:
@@ -571,8 +577,14 @@ def pull(version, show=True):
     version, LIVE = LIVE["version"], None
     code = ("import sys\ndoc = bridge.open(sys.argv[1])\n"
             "if sys.argv[2]: doc.SetDocumentPath(sys.argv[2])   # so that textures next to the original are found\n"
-            "doc.SetDocumentName(sys.argv[3])\n" + ("print(bridge.scene(limit=40))" if show else ""))
-    return run_request(version, {"code": code, "args": [reply["path"], reply.get("folder") or "", reply["name"]], "private": True}, 300)
+            "doc.SetDocumentName(sys.argv[3])\n")
+    args, timeout = [reply["path"], reply.get("folder") or "", reply["name"]], 300
+    if then:
+        code += "sys.argv[1:] = sys.argv[4:]\n" + then[0]
+        args, timeout = args + then[1], max(timeout, then[2])
+    else:
+        code += "print(bridge.scene(limit=40))"
+    return run_request(version, {"code": code, "args": args, "private": True}, timeout)
 
 
 def link_path(version):
@@ -686,7 +698,7 @@ def main():
         state = pick_live(a.version)
         if not state:
             return 1
-        return pull(state["version"], show=False) or tool(state["version"], a)
+        return pull(state["version"], then=tool_request(a))
     if a.cmd in ("install", "uninstall"):
         return install(a.version or DEFAULT_VERSION, a.cmd == "install")
     if a.live:

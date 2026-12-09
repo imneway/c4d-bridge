@@ -398,13 +398,18 @@ def _not_live(what):
 
 
 def open(path):
-    """Load a .c4d file and make it the active document. Returns the document."""
+    """Load a .c4d file in place of the active document (which is closed, so that copies do
+    not pile up). Returns the document."""
     _not_live("opening files")
     doc = c4d.documents.LoadDocument(path, c4d.SCENEFILTER_OBJECTS | c4d.SCENEFILTER_MATERIALS)
     if doc is None:
         raise IOError("could not load %s" % path)
+    old = c4d.documents.GetActiveDocument()
     c4d.documents.InsertBaseDocument(doc)
     c4d.documents.SetActiveDocument(doc)
+    # an empty untitled document is closed by Cinema 4D itself when another comes in
+    if old is not None and old.IsAlive() and old != doc:
+        c4d.documents.KillDocument(old)
     return doc
 
 

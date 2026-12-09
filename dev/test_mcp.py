@@ -21,16 +21,30 @@ def check(name, ok, detail=""):
 
 server = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 counter = [0]
+answers = {}
 
 
-def ask(method, params=None, wait=600):
+def post(method, params=None):
     counter[0] += 1
     server.stdin.write((json.dumps({"jsonrpc": "2.0", "id": counter[0], "method": method, "params": params or {}}) + "\n").encode())
     server.stdin.flush()
-    while True:
+    return counter[0]
+
+
+def answer(rid):
+    while rid not in answers:
         message = json.loads(server.stdout.readline())
-        if message.get("id") == counter[0]:
-            return message
+        answers[message.get("id")] = message
+    return answers.pop(rid)
+
+
+def ask(method, params=None):
+    return answer(post(method, params))
+
+
+def cancel(rid):
+    server.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid}}) + "\n").encode())
+    server.stdin.flush()
 
 
 def tool(tool_name, **arguments):
@@ -76,6 +90,24 @@ print("built", len(doc.GetObjects()))
     check("an error comes back as an error, with its message and exit code", bad and "on purpose" in text and "[exit code 1" in text, text[-160:])
     bad, text, _, _ = tool("c4d_run", code="print(1)", live=True, edit=True, note="测试")
     check("live without an open Cinema 4D says so instead of hanging", bad, text[-160:])
+    bad, text, _, _ = tool("c4d_run", code="n = doc.InsertObject(c4d.BaseObject(c4d.Onull)); doc.GetFirstObject().SetName('---LIGHTS---')")
+    bad, text, _, _ = tool("c4d_describe", name="---LIGHTS---", find="-")
+    check("names and search words that start with a dash are not taken for options", not bad and "---LIGHTS---" in text, text[-160:])
+
+    slow = post("tools/call", {"name": "c4d_run", "arguments": {"code": "import time\nfor i in range(60): time.sleep(0.5)\nprint('slow finished')", "version": VERSION}})
+    time.sleep(1.5)
+    queued = post("tools/call", {"name": "c4d_run", "arguments": {"code": "print('queued ran')", "version": VERSION}})
+    time.sleep(0.5)
+    cancel(queued)
+    q = answer(queued)["result"]
+    t = time.time()
+    cancel(slow)
+    r = answer(slow)["result"]
+    text = r["content"][0]["text"]
+    check("cancelling a waiting call drops it and leaves the running one alone; cancelling the running one interrupts it",
+          "cancelled before it started" in q["content"][0]["text"] and r["isError"] and "cancelled" in text and "slow finished" not in text and time.time() - t < 10,
+          "%.1fs  %s" % (time.time() - t, text[-120:]))
+
     r = ask("no/such/method")
     check("an unknown request gets an error answer", "error" in r)
 finally:

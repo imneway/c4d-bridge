@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI = os.path.join(os.path.dirname(HERE), "cli", "c4d_cli.py")
@@ -66,14 +67,19 @@ TOOLS = [
 ]
 
 _out = threading.Lock()
-_running = {}       # request id -> (version, live), so that a cancelled call can be interrupted
+_turn = threading.Lock()   # one call at a time goes to Cinema 4D, so that a cancel reaches the right one
+_calls = {}                # request id -> {"cancel": [c4d commands that interrupt it], "started", "cancelled"}
+_calls_lock = threading.Lock()
 
 
 def send(message):
     data = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
     with _out:
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()
+        try:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        except (OSError, ValueError):
+            pass            # the client has gone; nobody is left to tell
 
 
 def cli(args, version=None, live=False, stdin=None, timeout=None):
@@ -96,7 +102,7 @@ def picture_file(given, prefix):
     if given:
         return os.path.abspath(given)
     os.makedirs(PICTURES, exist_ok=True)
-    return os.path.join(PICTURES, "%s-%s-%03d.png" % (prefix, time.strftime("%Y%m%d-%H%M%S"), time.time() % 1 * 1000))
+    return os.path.join(PICTURES, "%s-%s-%s.png" % (prefix, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:6]))
 
 
 def call(name, a):
@@ -115,9 +121,10 @@ def call(name, a):
     elif name == "c4d_scene":
         code, text = cli(["scene"], version, live)
     elif name == "c4d_describe":
-        code, text = cli(["describe", a["name"]] + (["--find", a["find"]] if a.get("find") else []), version, live)
+        # "--find=" and "--": a name such as "---LIGHTS---" must not be taken for an option
+        code, text = cli(["describe"] + (["--find=" + a["find"]] if a.get("find") else []) + ["--", a["name"]], version, live)
     elif name == "c4d_types":
-        code, text = cli(["types"] + (["--find", a["find"]] if a.get("find") else []), version)
+        code, text = cli(["types"] + (["--find=" + a["find"]] if a.get("find") else []), version)
     elif name in ("c4d_shot", "c4d_render"):
         kind = name[4:]
         picture = picture_file(a.get("file"), kind)
@@ -132,7 +139,7 @@ def call(name, a):
     elif name == "c4d_pull":
         code, text = cli(["pull"], version)
     elif name in ("c4d_open", "c4d_save"):
-        code, text = cli([name[4:], a["file"]], version)
+        code, text = cli([name[4:], "--", a["file"]], version)
     elif name in ("c4d_reset", "c4d_status", "c4d_cancel"):
         code, text = cli([name[4:]], version, live and name == "c4d_cancel")
     else:
@@ -150,18 +157,49 @@ def call(name, a):
     return content, code != 0
 
 
-def handle_call(message):
-    params = message.get("params") or {}
-    rid = message["id"]
-    a = params.get("arguments") or {}
-    _running[rid] = (a.get("version"), bool(a.get("live")))
+def cancel_commands(name, a):
+    """The c4d commands that interrupt this call while it runs."""
+    version, live = a.get("version"), bool(a.get("live"))
+    if name == "c4d_render" and live:
+        # the render itself runs in the workbench of the open Cinema 4D's version
+        return [(["cancel"], v, False) for v in ([version] if version else ["2025", "2026"])]
+    return [(["cancel"], version, live)]
+
+
+def handle_call(rid, name, a):
+    state = _calls[rid]
+    queued = name not in ("c4d_status", "c4d_cancel")    # these two must get through while something runs
     try:
-        content, failed = call(params.get("name"), a)
-        send({"jsonrpc": "2.0", "id": rid, "result": {"content": content, "isError": failed}})
+        while queued and not _turn.acquire(timeout=0.2):
+            if state["cancelled"]:      # given up while waiting: answer now, not after the one before it
+                queued = False
+        with _calls_lock:
+            skip = state["cancelled"]
+            state["started"] = True
+        if skip:
+            content, failed = [{"type": "text", "text": "cancelled before it started"}], True
+        else:
+            content, failed = call(name, a)
     except Exception as e:    # a bad argument must not end the server
-        send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "%s: %s" % (type(e).__name__, e)}], "isError": True}})
+        content, failed = [{"type": "text", "text": "%s: %s" % (type(e).__name__, e)}], True
     finally:
-        _running.pop(rid, None)
+        if queued:
+            _turn.release()
+        with _calls_lock:
+            _calls.pop(rid, None)
+    send({"jsonrpc": "2.0", "id": rid, "result": {"content": content, "isError": failed}})
+
+
+def cancel(rid):
+    with _calls_lock:
+        state = _calls.get(rid)
+        if not state:
+            return
+        state["cancelled"] = True
+        running = state["started"]
+    if running:
+        for args, version, live in state["cancel"]:
+            cli(args, version, live, timeout=60)
 
 
 def main():
@@ -174,9 +212,7 @@ def main():
             continue
         method, rid = message.get("method"), message.get("id")
         if method == "notifications/cancelled":
-            target = _running.get((message.get("params") or {}).get("requestId"))
-            if target:
-                threading.Thread(target=cli, args=(["cancel"], target[0], target[1]), daemon=True).start()
+            threading.Thread(target=cancel, args=((message.get("params") or {}).get("requestId"),), daemon=True).start()
             continue
         if rid is None:
             continue          # other notifications need no answer
@@ -188,11 +224,20 @@ def main():
         elif method == "tools/list":
             send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
         elif method == "tools/call":
-            threading.Thread(target=handle_call, args=(message,)).start()   # not daemon: a call still running is finished at the end
+            params = message.get("params") or {}
+            name, a = params.get("name"), params.get("arguments") or {}
+            with _calls_lock:
+                _calls[rid] = {"cancel": cancel_commands(name, a), "started": False, "cancelled": False}
+            threading.Thread(target=handle_call, args=(rid, name, a), daemon=True).start()
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": rid, "result": {}})
         else:
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown method %s" % method}})
+
+
+    # the client has gone: interrupt what is still running in Cinema 4D, then end
+    for rid in list(_calls):
+        cancel(rid)
 
 
 if __name__ == "__main__":
