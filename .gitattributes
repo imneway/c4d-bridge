@@ -1,0 +1,3 @@
+cli/c4d text eol=lf
+*.py text eol=lf
+*.pyp text eol=lf
