@@ -16,7 +16,7 @@ import sys
 import time
 from ctypes import wintypes
 
-VERSION = [a for a in sys.argv[1:] if not a.startswith("-")][0] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else "2025"
+VERSION = ([a for a in sys.argv[1:] if not a.startswith("-")] or ["2025"])[0]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "cli"))
 import c4d_cli as cli   # noqa: E402
@@ -137,6 +137,10 @@ try:
           "Only in the copy [Cube]" in p.stdout and "(200, 200, 200)" in p.stdout and "WARNING" not in p.stderr
           and q.returncode == 0 and "Width" in q.stdout and "WARNING" not in q.stderr, (p.stderr + q.stderr).strip()[-200:])
 
+    live("run", "--edit", "-c", "kept = doc")
+    p = live("run", "-c", "print('kept' in dir())")
+    check("nothing is kept from one script to the next, so none can reach the open document through a leftover", p.stdout.strip() == "False")
+
     check("the test switch turns edits on", raw(state, {"op": "allow", "on": True}).get("ok") and "edits allowed" in c4d("status").stdout)
 
     edit = '''
@@ -145,7 +149,7 @@ ball = bridge.insert(c4d.BaseObject(c4d.Osphere)); ball.SetName("Ball")
 bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
 '''
     before = set(os.listdir(os.path.join(cli.HOME, "backups"))) if os.path.isdir(os.path.join(cli.HOME, "backups")) else set()
-    p = live("run", "--edit", "--note", "加一个立方体和一个球", "-", stdin=edit)
+    p = live("run", "--note", "加一个立方体和一个球", "--edit", stdin=edit)   # code from standard input, --edit last
     s = live("scene").stdout
     after = set(os.listdir(os.path.join(cli.HOME, "backups")))
     check("with the switch on, an edit changes the open document", p.returncode == 0 and "Made by Claude [Cube]" in s and "pos (300, 0, 0)" in s, p.stderr.strip()[-200:])

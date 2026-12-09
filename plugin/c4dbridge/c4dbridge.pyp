@@ -98,8 +98,10 @@ def _run(job, doc=None):
     sys.stdout = sys.stderr = job["out"]
     sys.argv = [name] + list(job.get("args") or [])
     bridge._host["doc"] = doc
-    # "private": the built-in commands (c4d scene, c4d shot ...) must not leave variables behind
-    scope = {} if job.get("private") else _scope
+    # "private": the built-in commands (c4d scene, c4d shot ...) must not leave variables behind.
+    # Live: nothing is kept either, or a later script could reach the user's document (or a
+    # stale copy of it) through a variable an earlier one left.
+    scope = {} if job.get("private") or LIVE else _scope
     scope.update(c4d=c4d, bridge=bridge, doc=doc or c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
     t = time.perf_counter()
     try:
@@ -114,6 +116,9 @@ def _run(job, doc=None):
     except Exception as e:
         reply["ok"] = False
         reply["err"] = "".join(traceback.format_exception(type(e), e, e.__traceback__.tb_next))
+    finally:
+        with _lock:   # the script is over: from here on a cancel has nothing to interrupt
+            _now.update(id=None, since=None)
     reply["ms"] = round((time.perf_counter() - t) * 1000, 2)
 
 
@@ -234,10 +239,10 @@ def _copy_to(doc, folder, keep):
     or its file, and keep only the newest `keep` copies there. Returns the path, or None."""
     folder = os.path.join(HOME, folder)
     os.makedirs(folder, exist_ok=True)
-    name = "%s %s.c4d" % (os.path.splitext(doc.GetDocumentName())[0], time.strftime("%Y%m%d-%H%M%S"))
+    name = "%s %s-%03d.c4d" % (os.path.splitext(doc.GetDocumentName())[0], time.strftime("%Y%m%d-%H%M%S"), time.time() % 1 * 1000)
     file = os.path.join(folder, name)
     copy = doc.GetClone(c4d.COPYFLAGS_DOCUMENT)
-    if not c4d.documents.SaveDocument(copy, file, c4d.SAVEDOCUMENTFLAGS_DONTADDTORECENTLIST, c4d.FORMAT_C4DEXPORT):
+    if copy is None or not c4d.documents.SaveDocument(copy, file, c4d.SAVEDOCUMENTFLAGS_DONTADDTORECENTLIST, c4d.FORMAT_C4DEXPORT):
         return None
     old = sorted((f for f in os.listdir(folder) if f.endswith(".c4d")), key=lambda f: os.path.getmtime(os.path.join(folder, f)))
     for f in old[:-keep]:
@@ -253,8 +258,12 @@ def _run_live(job):
     real = c4d.documents.GetActiveDocument()
     label = job.get("label") or "脚本"
     if not job.get("edit"):
+        copy = real.GetClone(c4d.COPYFLAGS_DOCUMENT)
+        if copy is None:      # never fall back to the real document
+            job["reply"] = {"ok": False, "err": "no copy of the open document could be made, so the script was not run\n"}
+            return
         before = real.GetHDirty(c4d.HDIRTYFLAGS_ALL)
-        _run(job, real.GetClone(c4d.COPYFLAGS_DOCUMENT))
+        _run(job, copy)
         # It reached past its copy. Not proof of a change (a first look at some things also
         # counts), but worth telling both sides.
         if real.GetHDirty(c4d.HDIRTYFLAGS_ALL) != before:
@@ -280,8 +289,13 @@ def _run_live(job):
     try:
         _run(job, real)
     finally:
-        real.EndUndo()
-        c4d.EventAdd()
+        for _ in range(3):    # a cancel that arrives late must not leave the undo step open
+            try:
+                real.EndUndo()
+                c4d.EventAdd()
+                break
+            except KeyboardInterrupt:
+                pass
     job["reply"]["backup"] = backup
     _note("修改：%s%s" % (label, "" if job["reply"].get("ok") else "（出错）"))
 

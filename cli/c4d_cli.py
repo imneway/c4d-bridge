@@ -10,7 +10,10 @@ open in the background and runs the Python sent to it.
 
     c4d scene                        what is in the document
     c4d describe NAME [--find TEXT]  every parameter of an object, material, "Object:Tag",
-                                     "render", "octane" or "camera", with ids and values
+                                     "render", "octane" or "camera", with ids and values;
+                                     "type:1029508" describes a type that is not in the scene
+    c4d types [--find TEXT]          the type ids of all objects, tags, materials and shaders
+                                     (--find octane: everything Octane adds)
     c4d shot out.png [--size WxH]    quick picture to check layout and framing
     c4d render out.png [--size WxH] [--samples N] [--engine octane|viewport|standard] [-t SECONDS]
     c4d open file.c4d                load a file and make it the active document
@@ -351,20 +354,24 @@ def live_states():
     global LIVE
     found = []
     for name in sorted(os.listdir(HOME) if os.path.isdir(HOME) else []):
-        if re.match(r"live-\d+-\d+\.json$", name):
-            state = read_json(os.path.join(HOME, name))
-            keep, LIVE = LIVE, state
-            try:
-                s = ask(None, {"op": "status"}, timeout=2) if state else None
-            except socket.timeout:
-                s = {"busy": True, "allow": None}      # there, but in the middle of something
-            except (NotRunning, OSError):
-                s = None
+        if not re.match(r"live-\d+-\d+\.json$", name):
+            continue
+        state = read_json(os.path.join(HOME, name))
+        if not isinstance(state, dict) or not created(state.get("pid") or 0):
+            remove(os.path.join(HOME, name))           # that Cinema 4D is gone
+            continue
+        keep, LIVE = LIVE, state
+        try:
+            s = ask(None, {"op": "status"}, timeout=2)
+        except socket.timeout:
+            s = None            # there but not answering; or its port now belongs to something else
+        except (NotRunning, OSError, ValueError):
+            s = None
+        finally:
             LIVE = keep
-            if s:
-                found.append(dict(state, allow=s.get("allow"), busy=s.get("busy")))
-            elif not created(state["pid"] if state else 0):
-                remove(os.path.join(HOME, name))
+        # the token went with the question, so an "ok" can only come from that very plugin
+        if s and s.get("ok") and s.get("live") and s.get("pid") == state["pid"]:
+            found.append(dict(state, allow=s.get("allow"), busy=s.get("busy")))
     return found
 
 
@@ -410,13 +417,15 @@ def parse_run(args):
     --edit and --note only mean something with --live: the script changes the user's open
     document, and TEXT is what the user reads in the panel about it (say it in their language)."""
     code, timeout, edit, note, i = None, 30.0 if LIVE else 300.0, False, None, 0
-    while i + 1 < len(args):
-        if args[i] in ("-t", "--timeout"):
-            timeout = float(args[i + 1])
-            i += 2
-        elif args[i] == "--edit":
+    while i < len(args):
+        if args[i] == "--edit":
             edit = True
             i += 1
+        elif i + 1 >= len(args):
+            break
+        elif args[i] in ("-t", "--timeout"):
+            timeout = float(args[i + 1])
+            i += 2
         elif args[i] == "--note":
             note = args[i + 1]
             i += 2
@@ -525,6 +534,8 @@ def tool(version, a):
     timeout = 120
     if a.cmd == "scene":
         code, args = "print(bridge.scene())", []
+    elif a.cmd == "types":
+        code, args = "import sys, json\nprint(bridge.types(json.loads(sys.argv[1])))", [json.dumps(a.find)]
     elif a.cmd == "describe":
         code = "import sys, json\nprint(bridge.describe(bridge.find(sys.argv[1]), find=json.loads(sys.argv[2])))"
         args = [a.name, json.dumps(a.find)]
@@ -641,6 +652,7 @@ def main():
     p.add_argument("-n", type=int, default=40)
     sub.add_parser("run", add_help=False, help="[-t SECONDS] (-c CODE | FILE | -) [script arguments]")
     sub.add_parser("scene")
+    sub.add_parser("types").add_argument("--find", help="only the lines containing this text")
     p = sub.add_parser("describe")
     p.add_argument("name")
     p.add_argument("--find", help="only the lines containing this text")
@@ -670,7 +682,7 @@ def main():
     if a.cmd in ("install", "uninstall"):
         return install(a.version or DEFAULT_VERSION, a.cmd == "install")
     if a.live:
-        if a.cmd not in ("run", "scene", "describe", "shot", "cancel", "status"):
+        if a.cmd not in ("run", "scene", "types", "describe", "shot", "cancel", "status"):
             say("c4d %s is not for the user's Cinema 4D; without --live it goes to the workbench" % a.cmd)
             return 1
         LIVE = pick_live(a.version) if a.cmd != "status" else None
@@ -693,7 +705,7 @@ def main():
         return log(version, a.n)
     if a.cmd == "run":
         return run(version, run_args)
-    if a.cmd in ("scene", "describe", "shot", "render", "open", "save"):
+    if a.cmd in ("scene", "types", "describe", "shot", "render", "open", "save"):
         return tool(version, a)
     return simple(version, a.cmd)
 

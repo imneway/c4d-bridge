@@ -4,6 +4,9 @@
     bridge.render(r"D:\\out\\a.png")             Octane render of the active document
     bridge.shot(r"D:\\out\\a.png")               quick picture to check layout and framing
     print(bridge.describe(bridge.find("Cube")))   every parameter of something, with its id
+    print(bridge.types("octane"))             the type ids of everything Octane adds
+    bridge.octane.material(...), .light(...), .environment(...), .camera(...), .settings(...)
+                                              ready-made Octane set-ups, see bridge_octane.py
 
 The `c4d scene`, `c4d render`, `c4d shot`, `c4d describe`, `c4d open` and `c4d save`
 commands are thin wrappers around these.
@@ -157,9 +160,40 @@ def shaders(node):
     return [sh for sh, depth in walk(node.GetFirstShader())]
 
 
+TYPES = (("object", c4d.PLUGINTYPE_OBJECT, c4d.BaseObject), ("tag", c4d.PLUGINTYPE_TAG, c4d.BaseTag),
+         ("material", c4d.PLUGINTYPE_MATERIAL, c4d.BaseMaterial), ("shader", c4d.PLUGINTYPE_SHADER, c4d.BaseShader),
+         ("videopost", c4d.PLUGINTYPE_VIDEOPOST, c4d.documents.BaseVideoPost))
+
+
+def types(find=None):
+    """Every kind of object, tag, material, shader and render effect this Cinema 4D has, one
+    per line: type id, kind, name, and the plugin file it comes from (so find="octane" gives
+    everything Octane adds). `find` keeps only the lines containing that text."""
+    rows = []
+    for kind, flag, make in TYPES:
+        for p in c4d.plugins.FilterPluginList(flag, True):
+            source = os.path.splitext(os.path.basename(p.GetFilename() or ""))[0]
+            rows.append("%-10d %-10s %-40s %s" % (p.GetID(), kind, p.GetName(), source))
+    if find:
+        rows = [r for r in rows if find.lower() in r.lower()]
+    return "\n".join(sorted(rows, key=lambda r: (r[11:21], r[22:].lower())))
+
+
+def new(type_id):
+    """A fresh thing of a type id from types(), not yet in any document: to look at its
+    parameters with describe(), or to insert."""
+    for kind, flag, make in TYPES:
+        if c4d.plugins.FindPlugin(type_id, flag):
+            return make(type_id)
+    raise ValueError("no object, tag, material, shader or videopost has the type id %r" % (type_id,))
+
+
 def find(name, doc=None):
     """Something in the document by name: an object, a material, "Object:Tag" for a tag,
-    or one of "render" (active render setting), "octane" (its Octane settings), "camera", "doc"."""
+    or one of "render" (active render setting), "octane" (its Octane settings), "camera", "doc".
+    "type:1029508" gives a fresh thing of that type id instead, to look at its parameters."""
+    if name.startswith("type:") and name[5:].strip().isdigit():
+        return new(int(name[5:]))
     doc = _doc(doc)
     if name == "doc":
         return doc
@@ -412,3 +446,6 @@ def remove(node):
     """Take an object, tag or material out of the document, in a way that Ctrl+Z takes back."""
     node.GetDocument().AddUndo(c4d.UNDOTYPE_DELETEOBJ, node)
     node.Remove()
+
+
+import bridge_octane as octane   # noqa: E402  (at the end: it uses what is defined above)

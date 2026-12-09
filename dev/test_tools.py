@@ -152,6 +152,45 @@ try:
     check("a size that makes no sense is refused with a clear message", p.returncode == 2 and "WIDTHxHEIGHT" in p.stderr
           and q.returncode == 1 and "size must be" in q.stderr)
 
+    p = c4d("types", "--find", "octane")
+    q = c4d("describe", "type:1029508", "--find", "color space")
+    check("types lists what Octane adds, and describe can look into a type that is not in the scene",
+          "1029508    shader     Image Texture" in p.stdout and "1029501    material   Octane Material" in p.stdout
+          and "1029526    tag        Octane Light" in p.stdout and "1=sRGB" in q.stdout, "%d Octane types" % len(p.stdout.splitlines()))
+
+    c4d("reset")
+    studio = '''
+import sys
+o = bridge.octane
+floor = c4d.BaseObject(c4d.Oplane); floor.SetName("Floor"); floor[c4d.PRIM_PLANE_WIDTH] = 4000; floor[c4d.PRIM_PLANE_HEIGHT] = 4000; doc.InsertObject(floor)
+balls = []
+for i, name in enumerate(("Red", "Gold", "Glass", "Glow")):
+    b = c4d.BaseObject(c4d.Osphere); b.SetName(name); b.SetAbsPos(c4d.Vector(-360 + i * 240, 100, 0)); doc.InsertObject(b); balls.append(b)
+o.assign(floor, o.material("Floor", color=(0.5, 0.5, 0.5), roughness=0.6))
+o.assign(balls[0], o.material("Red", color=(0.8, 0.08, 0.08), roughness=0.25))
+o.assign(balls[1], o.material("Gold", color=(1.0, 0.76, 0.33), roughness=0.2, metallic=1.0))
+o.assign(balls[2], o.material("Glass", kind="specular", roughness=0.0, index=1.5))
+o.assign(balls[3], o.material("Glow", color=(0, 0, 0), emission=8.0))
+o.light("Key", pos=(400, 600, -500), target=(0, 100, 0), power=12, size=(400, 400))
+o.environment(color=(0.25, 0.3, 0.4))
+o.camera(pos=(0, 350, -1100), target=(0, 90, 0), focal=30)
+o.settings(kernel="pathtracing", samples=300, size=(640, 360))
+b = c4d.bitmaps.BaseBitmap(); b.InitWith(bridge.render(sys.argv[1])["path"])
+def at(x, y): return tuple(b.GetPixel(x, y))
+print(at(151, 175), at(264, 175), at(489, 175), at(320, 300), b.GetBw(), b.GetBh())
+'''
+    file = out("tools_studio_%s.png" % VERSION)
+    p = c4d("run", "-", file, stdin=studio)
+    s = c4d("scene").stdout
+    try:
+        red, gold, glow, floor = [tuple(int(n) for n in part.strip("() ").split(",")) for part in p.stdout.split(")")[:4]]
+    except ValueError:
+        red = gold = glow = floor = (0, 0, 0)
+    check("the ready-made Octane set-ups give the picture they should: red ball, gold ball, glowing ball, lit floor",
+          p.returncode == 0 and red[0] > 2 * red[1] and red[0] > 2 * red[2] and gold[0] > gold[2] + 40 and min(glow) > 100 and min(floor) > 60   # the glowing ball's own colour is black
+          and "Octane kernel: Path Tracing" in s and "640x360" in s and "tags: Octane Light" in s and "tags: Octane Environment" in s and "tags: Octane Camera" in s,
+          "red %s gold %s glow %s floor %s  %s" % (red, gold, glow, floor, p.stderr.strip()[-200:]))
+
     p = c4d("render", out("tools_bad.gif"))
     check("an unsupported picture type is refused with a clear message", p.returncode == 1 and "unsupported picture type" in p.stderr)
 finally:
