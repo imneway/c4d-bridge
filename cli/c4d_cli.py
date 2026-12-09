@@ -20,6 +20,21 @@ Inside scripts the same helpers are available as `bridge` (see plugin/c4dbridge/
 
 Add -V 2026 (before the command) to pick the Cinema 4D version; the default is 2025.
 
+Live mode: the same commands, sent to the Cinema 4D the user is working in (once the plugin
+is installed there). Add --live before the command:
+
+    c4d --live scene | describe ... | shot out.png
+    c4d --live run script.py          the script gets a COPY of the open document
+    c4d --live run --edit --note "调亮主灯" script.py
+                                      the script changes the open document; only works while
+                                      the user has ticked "allow edits" in the Claude Bridge
+                                      panel; one undo step, and a backup copy is saved first.
+                                      The note is what the user reads in the panel.
+    c4d pull                          copy the user's open scene into the workbench, to
+                                      render or experiment there
+    c4d install | uninstall           put the plugin into the user's Cinema 4D (-V picks
+                                      the version; takes effect when it is next started)
+
 The workbench keeps its own settings folder, so it does not get in the way of a Cinema 4D
 of the same version that is open for normal work. Python standard library only.
 """
@@ -42,7 +57,8 @@ PLUGINS = os.path.join(os.path.dirname(HERE), "plugin")
 HOME = os.path.join(os.environ["LOCALAPPDATA"], "c4d-bridge")
 VERSIONS = ("2025", "2026")
 DEFAULT_VERSION = os.environ.get("C4D_BRIDGE_VERSION", "2025")
-EXIT_TIMEOUT, EXIT_STUCK = 124, 125
+EXIT_TIMEOUT, EXIT_STUCK, EXIT_REFUSED = 124, 125, 3
+LIVE = None   # with --live: the state (port, token, pid, version) of the user's Cinema 4D to talk to
 
 
 def exe(version):
@@ -53,19 +69,24 @@ def path(version, kind):
     return os.path.join(HOME, "workbench-%s.%s" % (version, kind))
 
 
-def prepare_prefs(version):
-    """The workbench's own settings folder. Two small files are copied in from the user's
-    normal settings folder (which is only read): the chosen licence method, without which
-    Cinema 4D stops at start-up and asks for it, and the Octane settings, so that renders
-    match the user's. Returns None if the user's folder cannot be found."""
-    own = os.path.join(HOME, "prefs-%s" % version)
+def user_prefs(version):
+    """The settings folder of the user's own Cinema 4D of this version, or None."""
     maxon = os.path.join(os.environ["APPDATA"], "Maxon")
     name = re.compile(r"Maxon Cinema 4D %s_[0-9A-Fa-f]{8}$" % version)
     users = [os.path.join(maxon, d) for d in (os.listdir(maxon) if os.path.isdir(maxon) else []) if name.match(d)]
     users = [d for d in users if os.path.exists(os.path.join(d, "licensetype.prf"))]
-    if not users:
+    return max(users, key=os.path.getmtime) if users else None
+
+
+def prepare_prefs(version, name="prefs-%s"):
+    """The workbench's own settings folder. Two small files are copied in from the user's
+    normal settings folder (which is only read): the chosen licence method, without which
+    Cinema 4D stops at start-up and asks for it, and the Octane settings, so that renders
+    match the user's. Returns None if the user's folder cannot be found."""
+    own = os.path.join(HOME, name % version)
+    user = user_prefs(version)
+    if not user:
         return None
-    user = max(users, key=os.path.getmtime)
     for rel in ("licensetype.prf", os.path.join("prefs", "oct.dat")):
         src, dst = os.path.join(user, rel), os.path.join(own, rel)
         if os.path.exists(src) and (not os.path.exists(dst) or os.path.getmtime(src) > os.path.getmtime(dst)):
@@ -182,8 +203,8 @@ class NotRunning(Exception):
 
 
 def connect(version, timeout=5):
-    state = read_json(path(version, "json"))
-    if not own_pid(version) or not state or "port" not in state:
+    state = LIVE or read_json(path(version, "json"))
+    if not (LIVE or own_pid(version)) or not state or "port" not in state:
         raise NotRunning()
     try:
         sock = socket.create_connection(("127.0.0.1", state["port"]), timeout=timeout)
@@ -324,7 +345,43 @@ def stop(version):
     return 0
 
 
+def live_states():
+    """Every Cinema 4D with a window that has the plugin and answers. Files left behind by
+    one that is gone are removed."""
+    global LIVE
+    found = []
+    for name in sorted(os.listdir(HOME) if os.path.isdir(HOME) else []):
+        if re.match(r"live-\d+-\d+\.json$", name):
+            state = read_json(os.path.join(HOME, name))
+            keep, LIVE = LIVE, state
+            try:
+                s = ask(None, {"op": "status"}, timeout=2) if state else None
+            except socket.timeout:
+                s = {"busy": True, "allow": None}      # there, but in the middle of something
+            except (NotRunning, OSError):
+                s = None
+            LIVE = keep
+            if s:
+                found.append(dict(state, allow=s.get("allow"), busy=s.get("busy")))
+            elif not created(state["pid"] if state else 0):
+                remove(os.path.join(HOME, name))
+    return found
+
+
+def pick_live(version):
+    """The one live Cinema 4D to talk to (of the version given with -V, if any), or None after
+    saying why not."""
+    found = [s for s in live_states() if not version or s["version"] == version]
+    if len(found) == 1:
+        return found[0]
+    say("no open Cinema 4D%s has the bridge plugin (c4d install, then restart Cinema 4D)" % (" " + version if version else "")
+        if not found else "more than one open Cinema 4D has the bridge plugin; pick one with -V: " + ", ".join(s["version"] for s in found))
+    return None
+
+
 def show_status():
+    for s in live_states():
+        print("live %s  pid %d, %s%s" % (s["version"], s["pid"], "edits allowed" if s["allow"] else "read-only", ", busy" if s["busy"] else ""))
     for version in VERSIONS:
         pid = own_pid(version)
         s = status(version) if pid else None
@@ -349,11 +406,19 @@ def emit(reply):
 
 
 def parse_run(args):
-    """c4d run [-t SECONDS] (-c CODE | FILE | -) [arguments for the script, taken as they are]"""
-    code, timeout, i = None, 300.0, 0
+    """c4d run [-t SECONDS] [--edit] [--note TEXT] (-c CODE | FILE | -) [arguments for the script, taken as they are]
+    --edit and --note only mean something with --live: the script changes the user's open
+    document, and TEXT is what the user reads in the panel about it (say it in their language)."""
+    code, timeout, edit, note, i = None, 30.0 if LIVE else 300.0, False, None, 0
     while i + 1 < len(args):
         if args[i] in ("-t", "--timeout"):
             timeout = float(args[i + 1])
+            i += 2
+        elif args[i] == "--edit":
+            edit = True
+            i += 1
+        elif args[i] == "--note":
+            note = args[i + 1]
             i += 2
         elif args[i] == "-c":
             code = args[i + 1]
@@ -362,13 +427,20 @@ def parse_run(args):
         else:
             break
     rest = args[i:]
+    file = None
     if code is not None:
-        return {"code": code, "args": rest}, timeout
-    if not rest or rest[0] == "-":
-        return {"code": sys.stdin.buffer.read().decode("utf-8-sig"), "args": rest[1:]}, timeout
-    file = os.path.abspath(rest[0])
-    with open(file, encoding="utf-8-sig") as f:
-        return {"code": f.read(), "file": file, "args": rest[1:]}, timeout
+        pass
+    elif not rest or rest[0] == "-":
+        code, rest = sys.stdin.buffer.read().decode("utf-8-sig"), rest[1:]
+    else:
+        file, rest = os.path.abspath(rest[0]), rest[1:]
+        with open(file, encoding="utf-8-sig") as f:
+            code = f.read()
+    first = (code.strip().splitlines() or [""])[0].lstrip("# ")[:60]   # what the panel shows without --note
+    request = {"code": code, "args": rest, "edit": edit, "label": note or (os.path.basename(file) if file else first)}
+    if file:
+        request["file"] = file
+    return request, timeout
 
 
 def run(version, args):
@@ -382,8 +454,10 @@ def run(version, args):
 def run_request(version, request, timeout):
     request.update(op="run", id=uuid.uuid4().hex)
     gone = "workbench %s went away while running the job; see %s" % (version, path(version, "log"))
+    if LIVE:
+        gone = "the Cinema 4D %s that was being talked to is gone" % LIVE["version"]
     for attempt in (1, 2):
-        if start(version, quiet=True):
+        if not LIVE and start(version, quiet=True):
             return 1
         try:
             sock, token = connect(version)
@@ -403,7 +477,8 @@ def run_request(version, request, timeout):
             say(gone)
             return 1
         if not reply.get("retry") or attempt == 2:
-            return emit(reply)
+            code = emit(reply)
+            return EXIT_REFUSED if code and reply.get("refused") else code
         time.sleep(0.5)   # it was just shutting down (idle for too long): start a new one
 
 
@@ -427,10 +502,11 @@ def give_up(version, job_id, sock, buf, timeout, gone):
             say(gone)
             return 1
         emit(reply)
-        say("the workbench is fine and keeps its state")
+        say("the user's Cinema 4D is fine" if LIVE else "the workbench is fine and keeps its state")
         return EXIT_TIMEOUT
-    say("the job is inside a single long Cinema 4D call and cannot be interrupted. "
-        "Wait for it (c4d status) or give it up with: c4d -V %s restart" % version)
+    say("the job is inside a single long Cinema 4D call and cannot be interrupted. " +
+        ("It is the user's Cinema 4D: wait for it (c4d status)." if LIVE else
+         "Wait for it (c4d status) or give it up with: c4d -V %s restart" % version))
     return EXIT_STUCK
 
 
@@ -463,7 +539,61 @@ def tool(version, a):
     else:   # open, save
         code = "import sys\nprint(bridge.%s(sys.argv[1]))" % a.cmd
         args = [os.path.abspath(a.file)]
-    return run_request(version, {"code": code, "args": args, "private": True}, timeout)
+    label = " ".join([a.cmd] + ([a.name] if a.cmd == "describe" else []))
+    return run_request(version, {"code": code, "args": args, "private": True, "label": label}, timeout)
+
+
+def pull(version):
+    """Copy the scene that is open in the user's Cinema 4D into the workbench of the same version."""
+    global LIVE
+    LIVE = pick_live(version)
+    if not LIVE:
+        return 1
+    try:
+        reply = ask(None, {"op": "export"}, timeout=120)
+    except (socket.timeout, NotRunning, OSError):
+        say("no answer from Cinema 4D %s" % LIVE["version"])
+        return 1
+    if not reply.get("ok"):
+        return emit(reply)
+    version, LIVE = LIVE["version"], None
+    code = ("import sys\ndoc = bridge.open(sys.argv[1])\n"
+            "if sys.argv[2]: doc.SetDocumentPath(sys.argv[2])   # so that textures next to the original are found\n"
+            "doc.SetDocumentName(sys.argv[3])\nprint(bridge.scene(limit=40))")
+    return run_request(version, {"code": code, "args": [reply["path"], reply.get("folder") or "", reply["name"]], "private": True}, 300)
+
+
+def link_path(version):
+    prefs = user_prefs(version)
+    return os.path.join(prefs, "plugins", "c4dbridge") if prefs else None
+
+
+def is_link(file):
+    try:
+        return bool(os.lstat(file).st_file_attributes & 0x400)   # a junction, not a real folder
+    except OSError:
+        return False
+
+
+def install(version, on):
+    """Make the user's Cinema 4D find the plugin: a link in its plugins folder that points
+    to the plugin folder of this project. Nothing is copied, and uninstall removes the link only."""
+    link = link_path(version)
+    if not link:
+        say("no settings folder of Cinema 4D %s found; open Cinema 4D %s normally once" % (version, version))
+        return 1
+    if is_link(link):
+        os.rmdir(link)       # removes the link, never what it points to
+    elif os.path.exists(link):
+        say("%s exists and is not a link made by this tool; left alone" % link)
+        return 1
+    if on:
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", link, os.path.join(PLUGINS, "c4dbridge")], check=True, stdout=subprocess.DEVNULL)
+        say("installed for Cinema 4D %s: %s\nIt takes effect the next time Cinema 4D %s is started; the panel is Extensions > Claude Bridge." % (version, link, version))
+    else:
+        say("removed from Cinema 4D %s" % version)
+    return 0
 
 
 def simple(version, op):
@@ -477,6 +607,8 @@ def simple(version, op):
         return 1
     if op == "cancel":
         say("cancel sent" if reply.get("cancelled") else "nothing is running")
+    if op == "allow":
+        return 0 if reply.get("ok") else 1
     return emit(reply)
 
 
@@ -496,6 +628,7 @@ def main():
         stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="c4d", description="Drive a Cinema 4D workbench.")
     ap.add_argument("-V", "--version", choices=VERSIONS, help="Cinema 4D version (default %s)" % DEFAULT_VERSION)
+    ap.add_argument("--live", action="store_true", help="talk to the Cinema 4D the user is working in, not to the workbench")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("start")
     p.add_argument("--idle", type=float, default=60, help="quit by itself after this many idle minutes (0 = never)")
@@ -521,6 +654,8 @@ def main():
             p.add_argument("-t", "--timeout", type=float, default=1800, help="seconds before the render is cancelled (default 1800)")
     for name in ("open", "save"):
         sub.add_parser(name).add_argument("file")
+    for name in ("pull", "install", "uninstall"):
+        sub.add_parser(name)
     argv, run_args = sys.argv[1:], []
     i = 0
     while i < len(argv) and argv[i].startswith("-"):
@@ -529,6 +664,18 @@ def main():
         argv, run_args = argv[:i + 1], argv[i + 1:]
     a = ap.parse_args(argv)
 
+    global LIVE
+    if a.cmd == "pull":
+        return pull(a.version)
+    if a.cmd in ("install", "uninstall"):
+        return install(a.version or DEFAULT_VERSION, a.cmd == "install")
+    if a.live:
+        if a.cmd not in ("run", "scene", "describe", "shot", "cancel", "status"):
+            say("c4d %s is not for the user's Cinema 4D; without --live it goes to the workbench" % a.cmd)
+            return 1
+        LIVE = pick_live(a.version) if a.cmd != "status" else None
+        if a.cmd != "status" and not LIVE:
+            return 1
     version = a.version
     if not version:   # without -V: the one workbench that is running, else the default
         alive = [v for v in VERSIONS if own_pid(v)]

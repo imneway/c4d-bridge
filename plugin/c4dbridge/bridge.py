@@ -7,6 +7,12 @@
 
 The `c4d scene`, `c4d render`, `c4d shot`, `c4d describe`, `c4d open` and `c4d save`
 commands are thin wrappers around these.
+
+For changes that the user should be able to take back with Ctrl+Z (live mode, `--edit`):
+
+    bridge.insert(obj)            put a new object or material into the document
+    bridge.change(obj)            call this BEFORE changing something that exists
+    bridge.remove(obj)            take something out of the document
 """
 import os
 import time
@@ -26,11 +32,13 @@ VIEWPORT_WORKS = c4d.GetC4DVersion() < 2026000
 FORMATS = {".png": c4d.FILTER_PNG, ".jpg": c4d.FILTER_JPG, ".jpeg": c4d.FILTER_JPG, ".tif": c4d.FILTER_TIF}
 
 # filled in by the receiver plugin: lets a render see a cancel and report its progress
-_host = {"cancel": lambda: False, "progress": lambda fraction: None}
+# Set by the receiver. "doc": the document the running script was given, when that is not
+# the open one (live mode hands scripts a copy); the helpers below then work on it too.
+_host = {"cancel": lambda: False, "progress": lambda fraction: None, "live": False, "doc": None}
 
 
 def _doc(doc):
-    return doc or c4d.documents.GetActiveDocument()
+    return doc or _host["doc"] or c4d.documents.GetActiveDocument()
 
 
 def walk(node, depth=0):
@@ -239,6 +247,9 @@ def render(path, size=None, samples=None, engine="octane", doc=None):
     fmt = FORMATS.get(os.path.splitext(path)[1].lower())
     if fmt is None:
         raise ValueError("unsupported picture type %r; use .png, .jpg or .tif" % os.path.splitext(path)[1])
+    if _host["live"] and engine != "viewport":
+        raise RuntimeError("no rendering inside the user's Cinema 4D; copy the scene to the workbench "
+                           "with `c4d pull` and render there")
     if size and (int(size[0]) < 1 or int(size[1]) < 1):
         raise ValueError("size must be (width, height), both at least 1; got %r" % (size,))
     quick = engine == "viewport"
@@ -347,8 +358,14 @@ def shot(path, size=(960, 540), doc=None):
 
 
 # ---------------------------------------------------------------- files
+def _not_live(what):
+    if _host["live"]:
+        raise RuntimeError("%s is not done inside the user's Cinema 4D; use the workbench (`c4d pull` copies the scene there)" % what)
+
+
 def open(path):
     """Load a .c4d file and make it the active document. Returns the document."""
+    _not_live("opening files")
     doc = c4d.documents.LoadDocument(path, c4d.SCENEFILTER_OBJECTS | c4d.SCENEFILTER_MATERIALS)
     if doc is None:
         raise IOError("could not load %s" % path)
@@ -359,6 +376,7 @@ def open(path):
 
 def save(path, doc=None):
     """Save the document as a .c4d file."""
+    _not_live("saving files")
     doc = _doc(doc)
     folder = os.path.dirname(os.path.abspath(path))
     if not os.path.isdir(folder):
@@ -368,3 +386,29 @@ def save(path, doc=None):
     doc.SetDocumentPath(os.path.dirname(os.path.abspath(path)))
     doc.SetDocumentName(os.path.basename(path))
     return path
+
+
+# ---------------------------------------------------------------- changes that can be undone
+def insert(node, parent=None, doc=None):
+    """Put a new object (optionally under `parent`) or a new material into the document,
+    in a way that Ctrl+Z takes back. Returns the node."""
+    doc = _doc(doc)
+    if isinstance(node, c4d.BaseMaterial):
+        doc.InsertMaterial(node)
+    else:
+        doc.InsertObject(node, parent)
+    doc.AddUndo(c4d.UNDOTYPE_NEWOBJ, node)
+    return node
+
+
+def change(node):
+    """Call this BEFORE changing an object, tag, material or render setting that is already
+    in the document, so that Ctrl+Z brings the old state back. Returns the node."""
+    node.GetDocument().AddUndo(c4d.UNDOTYPE_CHANGE, node)
+    return node
+
+
+def remove(node):
+    """Take an object, tag or material out of the document, in a way that Ctrl+Z takes back."""
+    node.GetDocument().AddUndo(c4d.UNDOTYPE_DELETEOBJ, node)
+    node.Remove()

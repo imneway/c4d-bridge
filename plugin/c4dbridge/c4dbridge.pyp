@@ -1,13 +1,22 @@
 """c4d-bridge receiver: runs inside Cinema 4D and executes the Python that the `c4d`
 command sends to it.
 
-Workbench mode only for now: a Cinema 4D started by `c4d start` without a window. Such a
-Cinema 4D would quit as soon as start-up is over, so this plugin keeps it alive by running
-its own loop on the main thread; every job runs right there, one after another.
+Two modes:
 
-The plugin does nothing at all unless `c4d start` launched this Cinema 4D (it checks for
-the C4D_BRIDGE_STATE environment variable), so it is harmless if it is ever found by a
-normal Cinema 4D.
+Workbench: a Cinema 4D started by `c4d start` without a window (it finds the
+C4D_BRIDGE_STATE environment variable). Such a Cinema 4D would quit as soon as start-up is
+over, so this plugin keeps it alive by running its own loop on the main thread; every job
+runs right there, one after another.
+
+Live: the user's own Cinema 4D, with a window, when this plugin has been installed into it
+(`c4d install`). The person working there comes first:
+- a script sees a copy of the open document, unless it was sent with --edit;
+- --edit is refused unless the user has ticked "allow edits" in the Claude Bridge panel,
+  and the tick only holds for the document it was given for and while the panel is open;
+- before an edit a backup copy of the document is saved, and the edit is one undo step;
+- no rendering, opening, saving or closing of files here, and no quitting.
+
+Any other Cinema 4D without a window (render jobs, tests of other projects) is left alone.
 """
 import ctypes
 import io
@@ -26,7 +35,13 @@ import c4d
 STATE = os.environ.get("C4D_BRIDGE_STATE")            # file to write port and token to
 IDLE = float(os.environ.get("C4D_BRIDGE_IDLE_MIN") or 0) * 60   # quit after this long without a job
 HEADLESS = "-nogui" in sys.argv
-ACTIVE = bool(STATE) and HEADLESS
+WORKBENCH = bool(STATE) and HEADLESS
+LIVE = not STATE and not HEADLESS
+ACTIVE = WORKBENCH or LIVE
+HOME = os.path.join(os.environ.get("LOCALAPPDATA", ""), "c4d-bridge")
+VERSION = c4d.GetC4DVersion() // 1000                 # 2025, 2026
+if LIVE:
+    STATE = os.path.join(HOME, "live-%d-%d.json" % (VERSION, os.getpid()))
 T0 = time.time()
 
 _token = secrets.token_hex(16)
@@ -40,12 +55,16 @@ _closing = False
 _info = {"pid": os.getpid(), "c4d": c4d.GetC4DVersion(), "ready": False}
 _real = sys.stdout, sys.stderr, list(sys.argv)
 _count = 0
-bridge = None
+_live = {"allow": False, "doc": None, "log": [], "busy": False}   # live mode: the switch, and what the panel lists
+bridge = live = None
 if ACTIVE:   # the helpers scripts can use; they report render progress and see a cancel through these two
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import bridge
     bridge._host["cancel"] = lambda: _now["cancel"]
     bridge._host["progress"] = lambda fraction: _progress(fraction)
+    bridge._host["live"] = LIVE
+if LIVE:
+    import live
 
 
 def _progress(fraction):
@@ -56,15 +75,17 @@ def _progress(fraction):
 def _write_state():
     """Written once, before anyone reads it: replacing a file that the `c4d` command happens
     to have open fails on Windows."""
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"pid": _info["pid"], "port": _info["port"], "token": _token}, f)
+        json.dump({"pid": _info["pid"], "port": _info["port"], "token": _token, "version": str(VERSION), "live": LIVE}, f)
     os.replace(tmp, STATE)
 
 
-def _run(job):
+def _run(job, doc=None):
     """Execute one piece of Python on the main thread. What it printed is collected in
-    job["out"]; _finish() puts everything back and sends the answer."""
+    job["out"]; _finish() puts everything back and sends the answer. `doc` is what the
+    script gets as its document; by default the one that is open."""
     global _count
     _count += 1
     name = job.get("file") or "<c4d run %d>" % _count
@@ -76,9 +97,10 @@ def _run(job):
     reply = job["reply"] = {"ok": True}
     sys.stdout = sys.stderr = job["out"]
     sys.argv = [name] + list(job.get("args") or [])
+    bridge._host["doc"] = doc
     # "private": the built-in commands (c4d scene, c4d shot ...) must not leave variables behind
     scope = {} if job.get("private") else _scope
-    scope.update(c4d=c4d, bridge=bridge, doc=c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
+    scope.update(c4d=c4d, bridge=bridge, doc=doc or c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
     t = time.perf_counter()
     try:
         with _lock:
@@ -102,6 +124,7 @@ def _finish(job):
         _now.update(id=None, since=None, cancel=False, progress=None)
     sys.stdout, sys.stderr = _real[0], _real[1]
     sys.argv = list(_real[2])
+    bridge._host["doc"] = None
     reply = job.get("reply") or {"ok": False, "cancelled": True, "err": "cancelled\n"}
     if "out" not in reply:
         reply["out"] = job["out"].getvalue() if job.get("out") else ""
@@ -181,13 +204,142 @@ def _loop():
 _SHUTTING_DOWN = {"ok": False, "retry": True, "out": "", "err": "the workbench is shutting down\n"}
 
 
+# ---------------------------------------------------------------- live mode
+def _note(text):
+    """A line for the panel."""
+    _live["log"].append("%s  %s" % (time.strftime("%H:%M"), text))
+    del _live["log"][:-40]
+
+
+def _allowed():
+    """Whether the script may change the open document: the switch is on, and the document
+    is still the one it was switched on for. Main thread only."""
+    doc = _live["doc"]
+    if _live["allow"] and doc is not None and doc.IsAlive() and doc == c4d.documents.GetActiveDocument():
+        return True
+    if _live["allow"]:
+        _note("换了文档，允许修改已自动关闭")
+    _live.update(allow=False, doc=None)
+    return False
+
+
+def _allow(on):
+    if bool(on) != _live["allow"]:
+        _note("允许修改：开" if on else "允许修改：关")
+    _live.update(allow=bool(on), doc=c4d.documents.GetActiveDocument() if on else None)
+
+
+def _copy_to(doc, folder, keep):
+    """Save a copy of a document into one of our own folders, without touching the document
+    or its file, and keep only the newest `keep` copies there. Returns the path, or None."""
+    folder = os.path.join(HOME, folder)
+    os.makedirs(folder, exist_ok=True)
+    name = "%s %s.c4d" % (os.path.splitext(doc.GetDocumentName())[0], time.strftime("%Y%m%d-%H%M%S"))
+    file = os.path.join(folder, name)
+    copy = doc.GetClone(c4d.COPYFLAGS_DOCUMENT)
+    if not c4d.documents.SaveDocument(copy, file, c4d.SAVEDOCUMENTFLAGS_DONTADDTORECENTLIST, c4d.FORMAT_C4DEXPORT):
+        return None
+    old = sorted((f for f in os.listdir(folder) if f.endswith(".c4d")), key=lambda f: os.path.getmtime(os.path.join(folder, f)))
+    for f in old[:-keep]:
+        try:
+            os.remove(os.path.join(folder, f))
+        except OSError:
+            pass
+    return file
+
+
+def _run_live(job):
+    """One script in the user's Cinema 4D. See the rules at the top of this file."""
+    real = c4d.documents.GetActiveDocument()
+    label = job.get("label") or "脚本"
+    if not job.get("edit"):
+        before = real.GetHDirty(c4d.HDIRTYFLAGS_ALL)
+        _run(job, real.GetClone(c4d.COPYFLAGS_DOCUMENT))
+        # It reached past its copy. Not proof of a change (a first look at some things also
+        # counts), but worth telling both sides.
+        if real.GetHDirty(c4d.HDIRTYFLAGS_ALL) != before:
+            job["reply"]["touched"] = True
+            job["reply"]["err"] = (job["reply"].get("err") or "") + \
+                "WARNING: this script was not sent with --edit, yet it reached the open document instead of its copy and may have changed it\n"
+            _note("注意：只读脚本碰了原场景：" + label)
+            c4d.EventAdd()
+        else:
+            _note("查看：" + label)
+        return
+    if not _allowed():
+        job["reply"] = {"ok": False, "refused": True, "err": "edits are not allowed: the user has to tick "
+                        "\"允许 Claude 修改这个场景\" in the Claude Bridge panel (Extensions menu) of this document\n"}
+        _note("已拒绝修改（开关未打开）：" + label)
+        return
+    backup = _copy_to(real, "backups", 10)
+    if not backup:
+        job["reply"] = {"ok": False, "err": "no backup copy could be saved, so nothing was changed\n"}
+        _note("已拒绝修改（备份失败）：" + label)
+        return
+    real.StartUndo()
+    try:
+        _run(job, real)
+    finally:
+        real.EndUndo()
+        c4d.EventAdd()
+    job["reply"]["backup"] = backup
+    _note("修改：%s%s" % (label, "" if job["reply"].get("ok") else "（出错）"))
+
+
+def _export():
+    """A copy of the open document for the workbench (`c4d pull`)."""
+    doc = c4d.documents.GetActiveDocument()
+    file = _copy_to(doc, "pull", 3)
+    if not file:
+        return {"ok": False, "err": "could not save a copy of the document\n"}
+    _note("复制场景到后台工作台")
+    return {"ok": True, "out": "", "path": file, "folder": doc.GetDocumentPath(), "name": doc.GetDocumentName()}
+
+
+def _drain():
+    """Main thread, live mode: run the jobs that are waiting, one after another."""
+    if _live["busy"]:      # a script that makes Cinema 4D handle messages must not start the next one
+        return
+    _live["busy"] = True
+    try:
+        while True:
+            try:
+                job = _jobs.get_nowait()
+            except queue.Empty:
+                return
+            with _lock:
+                _waiting.pop(job.get("id"), None)
+            if job.get("skip"):          # cancelled while it was waiting; already answered
+                continue
+            try:
+                if job["op"] == "export":
+                    job["reply"] = _export()
+                elif job["op"] == "allow":
+                    _allow(job.get("on"))
+                    job["reply"] = {"ok": True, "out": ""}
+                else:
+                    _run_live(job)
+            except KeyboardInterrupt:    # a cancel that landed just outside the script
+                pass
+            except Exception:
+                job["reply"] = {"ok": False, "err": traceback.format_exc()}
+            for _ in range(3):           # a late cancel must not escape into Cinema 4D
+                try:
+                    _finish(job)
+                    break
+                except KeyboardInterrupt:
+                    pass
+    finally:
+        _live["busy"] = False
+
+
 def _status():
     with _lock:
         busy = _now["since"]
         return {"ok": True, "pid": _info["pid"], "c4d": _info["c4d"], "ready": _info["ready"],
                 "busy": busy is not None, "busy_s": round(time.time() - busy, 1) if busy else 0,
                 "what": _now["what"] if busy else "", "progress": _now["progress"], "queued": _jobs.qsize(),
-                "up_s": round(time.time() - T0), "idle_min": IDLE / 60}
+                "up_s": round(time.time() - T0), "idle_min": IDLE / 60, "live": LIVE, "allow": _live["allow"]}
 
 
 def _cancel(req):
@@ -219,6 +371,8 @@ def _queue(req):
         if req.get("id") is not None:
             _waiting[req["id"]] = req
         _jobs.put(req)
+    if LIVE:
+        live.wake()
     req["done"].wait()
     return req["reply"]
 
@@ -234,7 +388,7 @@ def _client(conn):
                 reply = _status()
             elif req.get("op") == "cancel":
                 reply = _cancel(req)
-            elif req.get("op") in ("run", "reset", "quit"):
+            elif req.get("op") in OPS:
                 reply = _queue(req)
             else:
                 reply = {"ok": False, "err": "unknown request\n"}
@@ -246,6 +400,11 @@ def _client(conn):
         conn.close()
 
 
+# What may be asked for. Live: nothing that ends or empties the user's Cinema 4D. "allow"
+# flips the switch without the panel and only exists for this project's own tests.
+OPS = ("run", "reset", "quit") if WORKBENCH else ("run", "export") + (("allow",) if os.environ.get("C4D_BRIDGE_TEST") else ())
+
+
 def _serve(srv):
     while True:
         conn, _ = srv.accept()
@@ -253,8 +412,13 @@ def _serve(srv):
 
 
 def PluginMessage(id, data):
-    if ACTIVE and id == c4d.C4DPL_COMMANDLINEARGS:
+    if WORKBENCH and id == c4d.C4DPL_COMMANDLINEARGS:
         _loop()
+    elif LIVE and id == c4d.C4DPL_ENDACTIVITY:
+        try:
+            os.remove(STATE)
+        except OSError:
+            pass
     return False
 
 
@@ -263,5 +427,9 @@ if __name__ == "__main__" and ACTIVE:
     _srv.bind(("127.0.0.1", 0))   # this computer only, on a port picked by Windows
     _srv.listen(8)
     _info["port"] = _srv.getsockname()[1]
+    if LIVE:
+        live.host.update(drain=_drain, allowed=_allowed, allow=_allow, log=lambda: _live["log"])
+        live.register()
+        _info["ready"] = True
     _write_state()
     threading.Thread(target=_serve, args=(_srv,), daemon=True).start()
