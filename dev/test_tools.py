@@ -1,0 +1,144 @@
+"""End-to-end test of the looking tools (scene, describe, shot, render, open, save).
+
+    python dev\\test_tools.py 2025
+
+Restarts the workbench first, so that the viewport pictures are taken in a fresh Cinema 4D.
+"""
+import os
+import subprocess
+import sys
+import time
+
+VERSION = sys.argv[1] if len(sys.argv) > 1 else "2025"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLI = [sys.executable, os.path.join(ROOT, "cli", "c4d_cli.py"), "-V", VERSION]
+OUT = os.path.join(ROOT, "dev", "out")
+os.makedirs(OUT, exist_ok=True)
+failed = []
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+def c4d(*args, stdin=None, timeout=600):
+    t = time.time()
+    p = subprocess.run(CLI + list(args), input=stdin, capture_output=True, timeout=timeout, encoding="utf-8")
+    p.seconds = time.time() - t
+    return p
+
+
+def check(name, ok, detail=""):
+    print("%s  %s%s" % ("PASS" if ok else "FAIL", name, ("   " + detail) if detail else ""))
+    if not ok:
+        failed.append(name)
+
+
+def out(name):
+    file = os.path.join(OUT, name)
+    if os.path.exists(file):
+        os.remove(file)
+    return file
+
+
+def colours(file):
+    """How many different colours a picture has, counted inside the workbench."""
+    p = c4d("run", "-c", "import sys\nb = c4d.bitmaps.BaseBitmap(); b.InitWith(sys.argv[1])\n"
+            "print(len({tuple(b.GetPixel(x, y)) for x in range(0, b.GetBw(), 8) for y in range(0, b.GetBh(), 8)}), b.GetBw(), b.GetBh())", file)
+    return [int(x) for x in p.stdout.split()] if p.returncode == 0 else [0, 0, 0]
+
+
+BUILD = '''
+floor = c4d.BaseObject(c4d.Oplane); floor.SetName("Floor"); floor[c4d.PRIM_PLANE_WIDTH] = 2000; floor[c4d.PRIM_PLANE_HEIGHT] = 2000; doc.InsertObject(floor)
+group = c4d.BaseObject(c4d.Onull); group.SetName("Group"); doc.InsertObject(group)
+ball = c4d.BaseObject(c4d.Osphere); ball.SetName("Ball"); ball.SetAbsPos(c4d.Vector(-130, 100, 0)); ball.InsertUnder(group)
+box = c4d.BaseObject(c4d.Ocube); box.SetName("Box"); box.SetAbsPos(c4d.Vector(130, 100, 0)); box.SetAbsRot(c4d.Vector(0.5, 0, 0)); box.InsertUnder(group)
+mat = c4d.BaseMaterial(1029501); mat.SetName("Paint"); doc.InsertMaterial(mat)
+tag = ball.MakeTag(c4d.Ttexture); tag[c4d.TEXTURETAG_MATERIAL] = mat
+sky = c4d.BaseObject(c4d.Osky); sky.SetName("Sky"); doc.InsertObject(sky)
+cam = c4d.BaseObject(c4d.Ocamera); cam.SetName("Cam"); cam.SetAbsPos(c4d.Vector(0, 260, -900)); cam.SetAbsRot(c4d.Vector(0, -0.18, 0)); doc.InsertObject(cam)
+doc.GetRenderBaseDraw().SetSceneCamera(cam)
+doc.SetActiveObject(box)
+lamp = c4d.BaseObject(c4d.Olight); lamp.SetName("Lamp"); lamp.SetAbsPos(c4d.Vector(300, 500, -300)); doc.InsertObject(lamp)
+rd = doc.GetActiveRenderData(); rd.SetName("Mine"); rd[c4d.RDATA_XRES] = 800.0; rd[c4d.RDATA_YRES] = 450.0
+'''
+
+try:
+    c4d("stop")
+    c4d("start")
+    c4d("run", "-", stdin=BUILD)
+
+    p = c4d("scene")
+    text = p.stdout
+    check("scene lists the tree, the material and its user, the camera and the selection",
+          all(s in text for s in ("objects: 7", "\n  Group [Null]\n    Box [Cube]", "pos (130, 100, 0)", "rot (28.65, 0, 0) deg",
+                                  "tags: Material:Paint", "Paint [Octane Material]  on: Ball", "camera: Cam at (0, 260, -900)", "SELECTED",
+                                  "800x450", 'setting "Mine"')), "%d lines" % len(text.splitlines()))
+
+    p = c4d("describe", "Box", "--find", "size")
+    check("describe finds a parameter by name, with id and value", "1100" in p.stdout and "(200, 200, 200)" in p.stdout and "PRIM_CUBE_LEN" in p.stdout, p.stdout.strip().splitlines()[-1].strip())
+    p = c4d("describe", "Paint", "--find", "material type")
+    check("describe shows the choices of a drop-down", "2510=Diffuse" in p.stdout and "(Diffuse)" in p.stdout)
+    p = c4d("describe", "Ball:material", "--find", "projection")
+    check("describe reaches a tag as Object:Tag", "Projection" in p.stdout, p.stdout.strip().splitlines()[0])
+    p = c4d("describe", "render", "--find", "width")
+    check("describe reaches the render setting", "800" in p.stdout)
+    p = c4d("describe", "Nobody")
+    check("describe says so when nothing has that name", "nothing by that name" in p.stdout)
+
+    file = out("tools_shot_%s.png" % VERSION)
+    p = c4d("shot", file, "--size", "640x360")
+    n = colours(file)
+    check("shot: a real picture on the first try, in a fresh Cinema 4D, with an Octane material in the scene",
+          p.returncode == 0 and n[0] > 40 and n[1:] == [640, 360], "%d colours, %.1fs" % (n[0], p.seconds))
+
+    sizes = []
+    for n in range(12):   # many, at changing sizes: the viewport renderer of Cinema 4D 2026 crashed within five
+        again = out("tools_shot_again_%s.png" % VERSION)
+        c4d("shot", again, "--size", "%dx%d" % (960 - n % 3 * 160, 540 - n % 3 * 90))
+        sizes.append(colours(again))
+    check("twelve more shots work, and the document keeps its materials", "tags: Material:Paint" in c4d("scene").stdout
+          and all(c[0] > 40 for c in sizes) and [c[1:] for c in sizes] == [[960, 540], [800, 450], [640, 360]] * 4,
+          "colours %d to %d" % (min(c[0] for c in sizes), max(c[0] for c in sizes)))
+
+    file = out("tools_render_%s.png" % VERSION)
+    p = c4d("render", file, "--size", "640x360", "--samples", "300")
+    n = colours(file)
+    check("render: an Octane picture at the size asked for", p.returncode == 0 and n[0] > 40 and n[1:] == [640, 360], "%d colours, %.1fs  %s" % (n[0], p.seconds, p.stderr.strip()[-150:]))
+    q = c4d("scene")
+    check("render leaves the document's own render settings alone", 'setting "Mine"' in q.stdout and "800x450" in q.stdout
+          and c4d("run", "-c", "print(doc.GetFirstRenderData().GetNext())").stdout.strip() == "None")
+
+    file = out("tools_default_%s.jpg" % VERSION)
+    p = c4d("render", file, "--samples", "100")
+    n = colours(file)
+    check("render: without a size it uses the document's, and writes .jpg", n[1:] == [800, 450] and n[0] > 40, "%s" % n)
+
+    file = out("tools_long_%s.png" % VERSION)
+    slow = subprocess.Popen(CLI + ["render", file, "--size", "3840x2160", "--samples", "20000"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+    time.sleep(6)
+    s = c4d("status").stdout
+    c4d("cancel")
+    t = time.time()
+    err = slow.communicate(timeout=60)[1]
+    check("a render shows its progress in status and stops within seconds when cancelled",
+          "render " in s and "%" in s and slow.returncode == 1 and "cancelled" in err and "Traceback" not in err
+          and time.time() - t < 5 and not os.path.exists(file), [l for l in s.splitlines() if VERSION in l][0].split(",", 1)[-1].strip())
+
+    p = c4d("render", out("tools_limit_%s.png" % VERSION), "--size", "3840x2160", "--samples", "20000", "-t", "4")
+    check("a render that exceeds its time limit is stopped, the workbench stays usable",
+          p.returncode == 124 and p.seconds < 9 and c4d("run", "-c", "print(len(doc.GetObjects()))").stdout.strip() == "5", "%.1fs" % p.seconds)
+
+    file = out("tools_scene_%s.c4d" % VERSION)
+    p = c4d("save", file)
+    c4d("reset")
+    empty = c4d("scene").stdout
+    q = c4d("open", file)
+    back = c4d("scene").stdout
+    check("save, reset and open bring the scene back", p.returncode == 0 and "objects: 0" in empty and q.returncode == 0
+          and "objects: 7" in back and "Paint [Octane Material]  on: Ball" in back and os.path.basename(file) in back)
+
+    p = c4d("render", out("tools_bad.gif"))
+    check("an unsupported picture type is refused with a clear message", p.returncode == 1 and "unsupported picture type" in p.stderr)
+finally:
+    c4d("stop")
+
+print("\n%s: %s" % (VERSION, "ALL PASSED" if not failed else "FAILED: " + "; ".join(failed)))
+sys.exit(1 if failed else 0)

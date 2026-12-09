@@ -33,12 +33,19 @@ _token = secrets.token_hex(16)
 _jobs = queue.Queue()
 _scope = {}                                            # survives from one job to the next
 _lock = threading.Lock()                               # guards _now, _waiting and _closing
-_now = {"id": None, "since": None, "what": "", "thread": None, "cancel": False}   # the running job
+_now = {"id": None, "since": None, "what": "", "thread": None, "cancel": False, "progress": None}   # the running job
+# "progress" is a number from 0 to 1 while a bridge.render() is under way, else None
 _waiting = {}                                          # id -> job, for jobs that have not started yet
 _closing = False
 _info = {"pid": os.getpid(), "c4d": c4d.GetC4DVersion(), "ready": False}
 _real = sys.stdout, sys.stderr, list(sys.argv)
 _count = 0
+bridge = None
+if ACTIVE:   # the helpers scripts can use; they report render progress and see a cancel through these two
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bridge
+    bridge._host["cancel"] = lambda: _now["cancel"]
+    bridge._host["progress"] = lambda fraction: _now.__setitem__("progress", fraction)
 
 
 def _write_state():
@@ -64,11 +71,11 @@ def _run(job):
     reply = job["reply"] = {"ok": True}
     sys.stdout = sys.stderr = job["out"]
     sys.argv = [name] + list(job.get("args") or [])
-    _scope.update(c4d=c4d, doc=c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
+    _scope.update(c4d=c4d, bridge=bridge, doc=c4d.documents.GetActiveDocument(), __name__="__main__", __file__=name)
     t = time.perf_counter()
     try:
         with _lock:
-            _now.update(id=job.get("id"), since=time.time(), what=name, thread=threading.get_ident(), cancel=False)
+            _now.update(id=job.get("id"), since=time.time(), what=name, thread=threading.get_ident(), cancel=False, progress=None)
         exec(compile(code, name, "exec"), _scope)
     except SystemExit as e:
         reply["ok"] = e.code in (None, 0)
@@ -85,7 +92,7 @@ def _finish(job):
     """Put everything back after a job and send its answer. Safe to run twice: a cancel can
     land anywhere, also in here, and then the loop simply calls it again."""
     with _lock:
-        _now.update(id=None, since=None, cancel=False)
+        _now.update(id=None, since=None, cancel=False, progress=None)
     sys.stdout, sys.stderr = _real[0], _real[1]
     sys.argv = list(_real[2])
     reply = job.get("reply") or {"ok": False, "cancelled": True, "err": "cancelled\n"}
@@ -172,19 +179,21 @@ def _status():
         busy = _now["since"]
         return {"ok": True, "pid": _info["pid"], "c4d": _info["c4d"], "ready": _info["ready"],
                 "busy": busy is not None, "busy_s": round(time.time() - busy, 1) if busy else 0,
-                "what": _now["what"] if busy else "", "queued": _jobs.qsize(),
+                "what": _now["what"] if busy else "", "progress": _now["progress"], "queued": _jobs.qsize(),
                 "up_s": round(time.time() - T0), "idle_min": IDLE / 60}
 
 
 def _cancel(req):
     """Cancel one job: the one with the given id, or without an id whatever is running.
     A running job gets a KeyboardInterrupt, which works between two Python steps; it cannot
-    interrupt a single long call into Cinema 4D. A job that is still waiting is dropped."""
+    interrupt a single long call into Cinema 4D, except a bridge.render(), which checks the
+    cancel flag as it goes. A job that is still waiting is dropped."""
     jid = req.get("id")
     with _lock:
         if _now["since"] is not None and (jid is None or _now["id"] == jid):
             _now["cancel"] = True
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(_now["thread"]), ctypes.py_object(KeyboardInterrupt))
+            if _now["progress"] is None:   # a render watches the flag itself and stops cleanly
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(_now["thread"]), ctypes.py_object(KeyboardInterrupt))
             return {"ok": True, "cancelled": True}
         job = _waiting.pop(jid, None) if jid is not None else None
         if job is not None:

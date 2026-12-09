@@ -8,6 +8,16 @@ open in the background and runs the Python sent to it.
     c4d reset                        forget all variables, start with one empty document
     c4d cancel                       interrupt the job that is running
 
+    c4d scene                        what is in the document
+    c4d describe NAME [--find TEXT]  every parameter of an object, material, "Object:Tag",
+                                     "render", "octane" or "camera", with ids and values
+    c4d shot out.png [--size WxH]    quick picture to check layout and framing
+    c4d render out.png [--size WxH] [--samples N] [--engine octane|viewport|standard] [-t SECONDS]
+    c4d open file.c4d                load a file and make it the active document
+    c4d save file.c4d                save the active document
+
+Inside scripts the same helpers are available as `bridge` (see plugin\c4dbridge\bridge.py).
+
 Add -V 2026 (before the command) to pick the Cinema 4D version; the default is 2025.
 
 The workbench keeps its own settings folder, so it does not get in the way of a Cinema 4D
@@ -323,7 +333,8 @@ def show_status():
         elif not s:
             print("%s  pid %d, not answering (still starting, or stuck)" % (version, pid))
         elif s["busy"]:
-            print("%s  pid %d, busy for %.0fs with %s, %d waiting" % (version, pid, s["busy_s"], s["what"], s["queued"]))
+            doing = s["what"] + (", render %d%%" % (s["progress"] * 100) if s.get("progress") is not None else "")
+            print("%s  pid %d, busy for %.0fs with %s, %d waiting" % (version, pid, s["busy_s"], doing, s["queued"]))
         else:
             print("%s  pid %d, idle, up %d min, quits after %g idle min" % (version, pid, s["up_s"] // 60, s["idle_min"]))
     return 0
@@ -365,6 +376,10 @@ def run(version, args):
         print(parse_run.__doc__)
         return 0
     request, timeout = parse_run(args)
+    return run_request(version, request, timeout)
+
+
+def run_request(version, request, timeout):
     request.update(op="run", id=uuid.uuid4().hex)
     gone = "workbench %s went away while running the job; see %s" % (version, path(version, "log"))
     for attempt in (1, 2):
@@ -419,6 +434,33 @@ def give_up(version, job_id, sock, buf, timeout, gone):
     return EXIT_STUCK
 
 
+def size(text):
+    w, h = text.lower().split("x")
+    return int(w), int(h)
+
+
+def tool(version, a):
+    """The commands that are one call to a helper in plugin\c4dbridge\bridge.py."""
+    timeout = 120
+    if a.cmd == "scene":
+        code, args = "print(bridge.scene())", []
+    elif a.cmd == "describe":
+        code = "import sys, json\nprint(bridge.describe(bridge.find(sys.argv[1]), find=json.loads(sys.argv[2])))"
+        args = [a.name, json.dumps(a.find)]
+    elif a.cmd in ("shot", "render"):
+        options = {"size": size(a.size) if a.size else None}
+        if a.cmd == "render":
+            options.update(samples=a.samples, engine=a.engine)
+            timeout = a.timeout
+        code = ("import sys, json\nr = bridge.%s(sys.argv[1], **json.loads(sys.argv[2]))\n"
+                "print('%%s  %%dx%%d  %%.1fs' %% (r['path'], r['size'][0], r['size'][1], r['seconds']))" % a.cmd)
+        args = [os.path.abspath(a.file), json.dumps({k: v for k, v in options.items() if v is not None})]
+    else:   # open, save
+        code = "import sys\nprint(bridge.%s(sys.argv[1]))" % a.cmd
+        args = [os.path.abspath(a.file)]
+    return run_request(version, {"code": code, "args": args}, timeout)
+
+
 def simple(version, op):
     try:
         reply = ask(version, {"op": op}, timeout=30)
@@ -460,6 +502,20 @@ def main():
     p = sub.add_parser("log")
     p.add_argument("-n", type=int, default=40)
     sub.add_parser("run", add_help=False, help="[-t SECONDS] (-c CODE | FILE | -) [script arguments]")
+    sub.add_parser("scene")
+    p = sub.add_parser("describe")
+    p.add_argument("name")
+    p.add_argument("--find", help="only the lines containing this text")
+    for name in ("shot", "render"):
+        p = sub.add_parser(name)
+        p.add_argument("file", help="picture to write: .png, .jpg or .tif")
+        p.add_argument("--size", help="WIDTHxHEIGHT, e.g. 1280x720")
+        if name == "render":
+            p.add_argument("--samples", type=int, help="Octane max. samples")
+            p.add_argument("--engine", choices=("octane", "viewport", "standard"), default="octane")
+            p.add_argument("-t", "--timeout", type=float, default=1800, help="seconds before the render is cancelled (default 1800)")
+    for name in ("open", "save"):
+        sub.add_parser(name).add_argument("file")
     argv, run_args = sys.argv[1:], []
     i = 0
     while i < len(argv) and argv[i].startswith("-"):
@@ -485,6 +541,8 @@ def main():
         return log(version, a.n)
     if a.cmd == "run":
         return run(version, run_args)
+    if a.cmd in ("scene", "describe", "shot", "render", "open", "save"):
+        return tool(version, a)
     return simple(version, a.cmd)
 
 

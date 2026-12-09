@@ -1,0 +1,360 @@
+"""Helpers for scripts run through c4d-bridge. Inside a script they are available as `bridge`:
+
+    print(bridge.scene())                     what is in the document
+    bridge.render(r"D:\\out\\a.png")             Octane render of the active document
+    bridge.shot(r"D:\\out\\a.png")               quick picture to check layout and framing
+    print(bridge.describe(bridge.find("Cube")))   every parameter of something, with its id
+
+The `c4d scene`, `c4d render`, `c4d shot`, `c4d describe`, `c4d open` and `c4d save`
+commands are thin wrappers around these.
+"""
+import os
+import time
+import c4d
+
+OCTANE = 1029525
+ENGINES = {"octane": OCTANE, "viewport": c4d.RDATA_RENDERENGINE_PREVIEWHARDWARE,
+           "standard": c4d.RDATA_RENDERENGINE_STANDARD}
+ENGINE_NAMES = {OCTANE: "Octane", c4d.RDATA_RENDERENGINE_PREVIEWHARDWARE: "Viewport Renderer",
+                c4d.RDATA_RENDERENGINE_STANDARD: "Standard", c4d.RDATA_RENDERENGINE_PHYSICAL: "Physical",
+                1036219: "Redshift"}
+# Without a window, the viewport renderer of Cinema 4D 2026 crashes on the second to fifth
+# picture of any scene that has a camera or a light in it (access violation inside
+# c4d_simulation, once a document it has drawn is freed). 2025 is fine: 36 in a row.
+# So from 2026 on the quick picture comes from the standard renderer instead.
+VIEWPORT_WORKS = c4d.GetC4DVersion() < 2026000
+FORMATS = {".png": c4d.FILTER_PNG, ".jpg": c4d.FILTER_JPG, ".jpeg": c4d.FILTER_JPG, ".tif": c4d.FILTER_TIF}
+
+# filled in by the receiver plugin: lets a render see a cancel and report its progress
+_host = {"cancel": lambda: False, "progress": lambda fraction: None}
+
+
+def _doc(doc):
+    return doc or c4d.documents.GetActiveDocument()
+
+
+def walk(node, depth=0):
+    """Every object (or shader, tag...) from `node` on, with its children: (node, depth)."""
+    while node:
+        yield node, depth
+        for x in walk(node.GetDown(), depth + 1):
+            yield x
+        node = node.GetNext()
+
+
+def _num(x):
+    return ("%.2f" % x).rstrip("0").rstrip(".").replace("-0", "0") if abs(x) < 1e7 else "%g" % x
+
+
+def _vec(v):
+    return "(%s, %s, %s)" % (_num(v.x), _num(v.y), _num(v.z))
+
+
+def _cycle(node, pid):
+    """The choices of a drop-down parameter as {value: name}."""
+    for bc, did, grp in node.GetDescription(c4d.DESCFLAGS_DESC_NONE):
+        if did[0].id == pid:
+            return dict((i, v) for i, v in bc[c4d.DESC_CYCLE]) if bc[c4d.DESC_CYCLE] else {}
+    return {}
+
+
+def videopost(rd, kind=OCTANE, create=False):
+    """The Octane (or other) settings attached to a render setting."""
+    vp = rd.GetFirstVideoPost()
+    while vp:
+        if vp.GetType() == kind:
+            return vp
+        vp = vp.GetNext()
+    if create:
+        vp = c4d.documents.BaseVideoPost(kind)
+        rd.InsertVideoPost(vp)
+    return vp
+
+
+# ---------------------------------------------------------------- looking
+def scene(doc=None, limit=200):
+    """A text summary of the document: render settings, camera, object tree, materials."""
+    doc = _doc(doc)
+    out = []
+    name = doc.GetDocumentName()
+    where = os.path.join(doc.GetDocumentPath(), name) if doc.GetDocumentPath() else name + " (never saved)"
+    out.append("document: %s | frame %d, %d fps" % (where, doc.GetTime().GetFrame(doc.GetFps()), doc.GetFps()))
+
+    rd = doc.GetActiveRenderData()
+    engine = rd[c4d.RDATA_RENDERENGINE]
+    line = "render: %s, %dx%d, setting \"%s\"" % (ENGINE_NAMES.get(engine, "engine %s" % engine),
+                                                  rd[c4d.RDATA_XRES], rd[c4d.RDATA_YRES], rd.GetName())
+    vp = videopost(rd)
+    if vp is not None:
+        line += " | Octane kernel: %s" % _cycle(vp, 3001).get(vp[3001], vp[3001])
+    elif engine == OCTANE:
+        line += " | no Octane settings attached"
+    out.append(line)
+
+    bd = doc.GetRenderBaseDraw()
+    cam = bd.GetSceneCamera(doc) if bd else None
+    out.append("camera: %s" % ("%s at %s" % (cam.GetName(), _vec(cam.GetMg().off)) if cam else "editor camera (no camera object in use)"))
+
+    objects = list(walk(doc.GetFirstObject()))
+    out.append("objects: %d" % len(objects))
+    active = set(id(o) for o in doc.GetActiveObjects(c4d.GETACTIVEOBJECTFLAGS_CHILDREN))
+    for obj, depth in objects[:limit]:
+        bits = ["%s%s [%s]" % ("  " * (depth + 1), obj.GetName(), obj.GetTypeName())]
+        pos, rot, scale = obj.GetRelPos(), obj.GetRelRot(), obj.GetRelScale()
+        if pos != c4d.Vector():
+            bits.append("pos " + _vec(pos))
+        if rot != c4d.Vector():
+            bits.append("rot " + _vec(c4d.Vector(c4d.utils.RadToDeg(rot.x), c4d.utils.RadToDeg(rot.y), c4d.utils.RadToDeg(rot.z))) + " deg")
+        if scale != c4d.Vector(1):
+            bits.append("scale " + _vec(scale))
+        if obj.IsInstanceOf(c4d.Opoint):
+            bits.append("%d points" % obj.GetPointCount())
+        if obj[c4d.ID_BASEOBJECT_VISIBILITY_RENDER] == 1:
+            bits.append("hidden in render")
+        if obj[c4d.ID_BASEOBJECT_VISIBILITY_EDITOR] == 1:
+            bits.append("hidden in viewport")
+        tags = []
+        for tag in obj.GetTags():
+            if tag.GetType() == c4d.Ttexture:
+                mat = tag[c4d.TEXTURETAG_MATERIAL]
+                tags.append("Material:%s" % (mat.GetName() if mat else "none"))
+            else:
+                tags.append(tag.GetTypeName())
+        if tags:
+            bits.append("tags: " + ", ".join(tags))
+        if id(obj) in active or obj.GetBit(c4d.BIT_ACTIVE):
+            bits.append("SELECTED")
+        out.append("  ".join(bits))
+    if len(objects) > limit:
+        out.append("  ... and %d more (bridge.scene(limit=N) shows more)" % (len(objects) - limit))
+
+    mats = doc.GetMaterials()
+    out.append("materials: %d" % len(mats))
+    users = {}
+    for obj, depth in objects:
+        for tag in obj.GetTags():
+            if tag.GetType() == c4d.Ttexture and tag[c4d.TEXTURETAG_MATERIAL]:
+                users.setdefault(tag[c4d.TEXTURETAG_MATERIAL].GetName(), []).append(obj.GetName())
+    for mat in mats[:limit]:
+        used = users.get(mat.GetName(), [])
+        out.append("  %s [%s]%s" % (mat.GetName(), mat.GetTypeName(),
+                                    "  on: " + ", ".join(used[:6]) + (" ..." if len(used) > 6 else "") if used else "  (not used)"))
+    return "\n".join(out)
+
+
+def shaders(node):
+    """All shaders inside a material (or tag, or shader), as a flat list in tree order."""
+    return [sh for sh, depth in walk(node.GetFirstShader())]
+
+
+def find(name, doc=None):
+    """Something in the document by name: an object, a material, "Object:Tag" for a tag,
+    or one of "render" (active render setting), "octane" (its Octane settings), "camera", "doc"."""
+    doc = _doc(doc)
+    if name == "doc":
+        return doc
+    if name == "render":
+        return doc.GetActiveRenderData()
+    if name == "octane":
+        return videopost(doc.GetActiveRenderData())
+    if name == "camera":
+        bd = doc.GetRenderBaseDraw()
+        return bd.GetSceneCamera(doc) if bd else None
+    if ":" in name and doc.SearchObject(name) is None:
+        obj_name, tag_name = name.rsplit(":", 1)
+        obj = doc.SearchObject(obj_name)
+        for tag in (obj.GetTags() if obj else []):
+            if tag_name.lower() in tag.GetTypeName().lower() or tag_name.lower() in tag.GetName().lower():
+                return tag
+        return None
+    return doc.SearchObject(name) or doc.SearchMaterial(name)
+
+
+def describe(node, find=None):
+    """Every parameter of an object, tag, material, shader or render setting: its id, its
+    name in the interface, its value, and for drop-downs the choices. `find` keeps only
+    the lines containing that text."""
+    if node is None:
+        return "nothing by that name"
+    head = "%s [%s, type id %d]" % (node.GetName(), node.GetTypeName(), node.GetType())
+    rows = []
+    for bc, did, grp in node.GetDescription(c4d.DESCFLAGS_DESC_NONE):
+        label = bc[c4d.DESC_NAME]
+        if not label or did[0].dtype in (c4d.DTYPE_GROUP, c4d.DTYPE_SEPARATOR, c4d.DTYPE_BUTTON):
+            continue
+        pid = did[0].id
+        try:
+            value = node[did]
+        except Exception:
+            value = "<not readable from Python>"
+        if isinstance(value, c4d.Vector):
+            text = _vec(value)
+        elif isinstance(value, c4d.BaseList2D):
+            text = "-> %s [%s]" % (value.GetName(), value.GetTypeName())
+        elif isinstance(value, float):
+            text = _num(value)
+        else:
+            text = repr(value) if isinstance(value, str) else str(value)
+        choices = bc[c4d.DESC_CYCLE]
+        if choices:
+            names = [(i, v) for i, v in choices]
+            text += " (%s)" % dict(names).get(value, "?")
+            if len(names) <= 16:
+                text += "   choices: " + ", ".join("%s=%s" % (i, v) for i, v in names)
+        ident = bc[c4d.DESC_IDENT]
+        rows.append("  %-6d %-34s %s%s" % (pid, label, text, "   {%s}" % ident if ident else ""))
+    if find:
+        rows = [r for r in rows if find.lower() in r.lower()]
+    inner = shaders(node) if isinstance(node, c4d.BaseList2D) and not isinstance(node, c4d.documents.BaseDocument) else []
+    tail = []
+    if inner and not find:
+        tail.append("shaders inside (bridge.shaders(x)[n] gives one of them):")
+        tail += ["  [%d] %s%s [%s, type id %d]" % (n, "  " * depth, sh.GetName(), sh.GetTypeName(), sh.GetType())
+                 for n, (sh, depth) in enumerate(walk(node.GetFirstShader()))]
+    return "\n".join([head] + rows + tail)
+
+
+# ---------------------------------------------------------------- pictures
+class _Stopper(c4d.threading.C4DThread):
+    """Does nothing; a render can be stopped by ending this thread from its progress callback."""
+
+    def Main(self):
+        while not self.TestBreak():
+            time.sleep(0.05)
+
+
+def render(path, size=None, samples=None, engine="octane", doc=None):
+    """Render the document to a picture file (.png, .jpg or .tif).
+
+    size     (width, height); default: what the document's render setting says
+    samples  Octane "Max. samples"; default: what the document says
+    engine   "octane", "standard", or "viewport": the quick picture that shot() takes
+
+    The document's own render settings are left as they were. Can be cancelled while it
+    runs (`c4d cancel`, or the time limit of `c4d render -t`). Returns a dict with the
+    path, the size and the seconds it took."""
+    doc = _doc(doc)
+    fmt = FORMATS.get(os.path.splitext(path)[1].lower())
+    if fmt is None:
+        raise ValueError("unsupported picture type %r; use .png, .jpg or .tif" % os.path.splitext(path)[1])
+    if engine == "viewport":
+        # drawn from a throw-away copy of the document, see _viewport_copy()
+        target, old = _viewport_copy(doc), None
+        rd = target.GetActiveRenderData()
+        if not VIEWPORT_WORKS:
+            engine = "standard"
+    else:
+        # RenderDocument takes the engine's own settings from the document's current render
+        # setting, so work on a copy that is made current for the duration of the render
+        target, old = doc, doc.GetActiveRenderData()
+        rd = old.GetClone()
+        doc.InsertRenderData(rd)
+        doc.SetActiveRenderData(rd)
+    stopper = _Stopper()
+    state = {"stop": False, "last": 0.0}
+    _host["progress"](0.0)   # from here on a cancel is ours to notice, see progress()
+
+    def progress(fraction, kind):
+        try:
+            if _host["cancel"]():
+                state["stop"] = True
+            now = time.time()
+            if now - state["last"] > 0.25:
+                state["last"] = now
+                _host["progress"](fraction)
+        except KeyboardInterrupt:       # the cancel itself arriving while we are in here
+            state["stop"] = True
+        if state["stop"]:
+            stopper.End(False)
+
+    try:
+        rd[c4d.RDATA_RENDERENGINE] = ENGINES[engine]
+        if engine == "octane":
+            vp = videopost(rd, OCTANE, create=True)
+            if samples:
+                for bc, did, grp in vp.GetDescription(c4d.DESCFLAGS_DESC_NONE):
+                    if bc[c4d.DESC_NAME] in ("Max. samples", "Max samples"):   # one per kernel
+                        vp[did[0].id] = int(samples)
+        if size:
+            rd[c4d.RDATA_XRES], rd[c4d.RDATA_YRES] = float(size[0]), float(size[1])
+            rd[c4d.RDATA_FILMASPECT] = float(size[0]) / float(size[1])
+        w, h = int(rd[c4d.RDATA_XRES]), int(rd[c4d.RDATA_YRES])
+        bmp = c4d.bitmaps.BaseBitmap()
+        if bmp.Init(w, h, 24) != c4d.IMAGERESULT_OK:
+            raise MemoryError("no memory for a %dx%d picture" % (w, h))
+        target.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
+        stopper.Start()
+        t = time.time()
+        flags = c4d.RENDERFLAGS_EXTERNAL
+        if old is None:   # the copy made for the quick picture needs no second copy
+            flags |= c4d.RENDERFLAGS_NODOCUMENTCLONE
+        result = c4d.documents.RenderDocument(target, rd.GetDataInstance(), bmp, flags, th=stopper.Get(), prog=progress)
+        seconds = time.time() - t
+    finally:
+        stopper.End(True)   # wait for it: Cinema 4D complains when a running thread is thrown away
+        if old is not None:
+            doc.SetActiveRenderData(old)
+            rd.Remove()
+        # the copy for the quick picture is simply dropped; KillDocument on it crashes Cinema 4D 2026
+        _host["progress"](None)
+    if state["stop"] or result == c4d.RENDERRESULT_USERBREAK:
+        raise KeyboardInterrupt()
+    if result != c4d.RENDERRESULT_OK:
+        raise RuntimeError("render failed, Cinema 4D result code %s" % result)
+    folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    if bmp.Save(path, fmt) != c4d.IMAGERESULT_OK:
+        raise IOError("could not write %s" % path)
+    return {"path": path, "size": (w, h), "seconds": round(seconds, 2), "engine": engine}
+
+
+def _viewport_copy(doc):
+    """A copy of the document for the quick picture; the document itself is not touched.
+
+    In the copy, materials that are not plain Cinema 4D ones are unlinked from their
+    objects: without a window, an object that carries an Octane material makes the whole
+    viewport picture black (log: "Redraw failed: outofmemory [c4dvp_material_emulated.cpp]"),
+    and unlinking in the document itself after such a failed draw crashes Cinema 4D 2026."""
+    copy = doc.GetClone(c4d.COPYFLAGS_DOCUMENT)
+    for obj, depth in walk(copy.GetFirstObject()):
+        for tag in obj.GetTags():
+            if tag.GetType() == c4d.Ttexture:
+                mat = tag[c4d.TEXTURETAG_MATERIAL]
+                if mat is not None and mat.GetType() != c4d.Mmaterial:
+                    tag[c4d.TEXTURETAG_MATERIAL] = None
+    return copy
+
+
+def shot(path, size=(960, 540), doc=None):
+    """A quick picture through the camera in use, to check layout and framing.
+
+    In Cinema 4D 2025 it is the viewport: grid, selection, handles, and helper objects
+    such as splines, nulls and lights. From 2026 on it is a plain render without those
+    (see VIEWPORT_WORKS). Objects with Octane materials are plain grey either way; for
+    the real look use render()."""
+    return render(path, size=size, engine="viewport", doc=doc)
+
+
+# ---------------------------------------------------------------- files
+def open(path):
+    """Load a .c4d file and make it the active document. Returns the document."""
+    doc = c4d.documents.LoadDocument(path, c4d.SCENEFILTER_OBJECTS | c4d.SCENEFILTER_MATERIALS)
+    if doc is None:
+        raise IOError("could not load %s" % path)
+    c4d.documents.InsertBaseDocument(doc)
+    c4d.documents.SetActiveDocument(doc)
+    return doc
+
+
+def save(path, doc=None):
+    """Save the document as a .c4d file."""
+    doc = _doc(doc)
+    folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    if not c4d.documents.SaveDocument(doc, path, c4d.SAVEDOCUMENTFLAGS_NONE, c4d.FORMAT_C4DEXPORT):
+        raise IOError("could not save %s" % path)
+    doc.SetDocumentPath(os.path.dirname(os.path.abspath(path)))
+    doc.SetDocumentName(os.path.basename(path))
+    return path
