@@ -9,12 +9,16 @@ open in the background and runs the Python sent to it.
     c4d cancel                       interrupt the job that is running
 
 Add -V 2026 (before the command) to pick the Cinema 4D version; the default is 2025.
-Python standard library only.
+
+The workbench keeps its own settings folder, so it does not get in the way of a Cinema 4D
+of the same version that is open for normal work. Python standard library only.
 """
 import argparse
 import ctypes
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,7 +30,6 @@ PLUGINS = os.path.join(os.path.dirname(HERE), "plugin")
 HOME = os.path.join(os.environ["LOCALAPPDATA"], "c4d-bridge")
 VERSIONS = ("2025", "2026")
 DEFAULT_VERSION = os.environ.get("C4D_BRIDGE_VERSION", "2025")
-OWN_PREFS = bool(os.environ.get("C4D_BRIDGE_OWN_PREFS"))   # experiment for step 3, see 开发方案.md
 EXIT_TIMEOUT, EXIT_STUCK = 124, 125
 
 
@@ -36,6 +39,27 @@ def exe(version):
 
 def path(version, kind):
     return os.path.join(HOME, "workbench-%s.%s" % (version, kind))
+
+
+def prepare_prefs(version):
+    """The workbench's own settings folder. Two small files are copied in from the user's
+    normal settings folder (which is only read): the chosen licence method, without which
+    Cinema 4D stops at start-up and asks for it, and the Octane settings, so that renders
+    match the user's. Returns None if the user's folder cannot be found."""
+    own = os.path.join(HOME, "prefs-%s" % version)
+    maxon = os.path.join(os.environ["APPDATA"], "Maxon")
+    name = re.compile(r"Maxon Cinema 4D %s_[0-9A-Fa-f]{8}$" % version)
+    users = [os.path.join(maxon, d) for d in (os.listdir(maxon) if os.path.isdir(maxon) else []) if name.match(d)]
+    users = [d for d in users if os.path.exists(os.path.join(d, "licensetype.prf"))]
+    if not users:
+        return None
+    user = max(users, key=os.path.getmtime)
+    for rel in ("licensetype.prf", os.path.join("prefs", "oct.dat")):
+        src, dst = os.path.join(user, rel), os.path.join(own, rel)
+        if os.path.exists(src) and (not os.path.exists(dst) or os.path.getmtime(src) > os.path.getmtime(dst)):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+    return own
 
 
 def read_json(file):
@@ -62,14 +86,12 @@ def say(text):
 # ---- Windows processes. A workbench is only ever recognised by the process id AND the
 # ---- creation time recorded when this tool started it, never by its name.
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-psapi = ctypes.WinDLL("psapi", use_last_error=True)
 k32.OpenProcess.restype = wintypes.HANDLE
 k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 k32.CloseHandle.argtypes = [wintypes.HANDLE]
 k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
 k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
 QUERY, TERMINATE, SYNCHRONIZE, WAIT_TIMEOUT = 0x1000, 0x0001, 0x00100000, 258
 
 
@@ -87,28 +109,6 @@ def created(pid):
         return (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
     finally:
         k32.CloseHandle(h)
-
-
-def image(pid):
-    h = k32.OpenProcess(QUERY, False, pid)
-    if not h:
-        return ""
-    try:
-        buf = ctypes.create_unicode_buffer(1024)
-        size = wintypes.DWORD(1024)
-        return buf.value if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
-    finally:
-        k32.CloseHandle(h)
-
-
-def others_running(version):
-    """Process ids of Cinema 4Ds of this version that this tool did not start, e.g. the one
-    the user is working in. Only used to avoid getting in their way; they are never touched."""
-    pids = (wintypes.DWORD * 8192)()
-    got = wintypes.DWORD()
-    psapi.EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(got))
-    target = os.path.normcase(exe(version))
-    return [p for p in pids[:got.value // 4] if p and os.path.normcase(image(p)) == target]
 
 
 def own_pid(version):
@@ -193,7 +193,7 @@ def status(version):
 
 
 # ---- commands
-def start(version, idle_min=60, force=False, quiet=False):
+def start(version, idle_min=60, quiet=False):
     pid = own_pid(version)
     if pid:
         s = status(version)
@@ -205,27 +205,20 @@ def start(version, idle_min=60, force=False, quiet=False):
         if not os.path.exists(exe(version)):
             say("Cinema 4D %s is not installed at %s" % (version, exe(version)))
             return 1
-        other = others_running(version)
-        if other and not force and not OWN_PREFS:
-            say("Cinema 4D %s is already open (pid %s) and a workbench of the same version would share its "
-                "settings folder. Use the other version, or --force." % (version, ", ".join(map(str, other))))
-            return 1
         os.makedirs(HOME, exist_ok=True)
+        prefs = prepare_prefs(version)
+        if not prefs:
+            say("no settings folder of Cinema 4D %s with a licence choice found; open Cinema 4D %s normally once" % (version, version))
+            return 1
         remove(path(version, "json"), path(version, "proc.json"))
         env = dict(os.environ, C4D_BRIDGE_STATE=path(version, "json"), C4D_BRIDGE_IDLE_MIN=str(idle_min))
-        args = [exe(version), "-nogui", "g_additionalModulePath=%s" % PLUGINS]
-        if OWN_PREFS:
-            args.append("g_prefsPath=%s" % os.path.join(HOME, "prefs-%s" % version))
+        args = [exe(version), "-nogui", "g_additionalModulePath=%s" % PLUGINS, "g_prefsPath=%s" % prefs]
         flags = 0x08000000 | 0x00000200   # no console window, own process group
-        stdin = subprocess.PIPE if OWN_PREFS else subprocess.DEVNULL
         with open(path(version, "log"), "wb") as log:
             try:      # 0x01000000: do not die together with the shell that ran this command
-                p = subprocess.Popen(args, env=env, stdin=stdin, stdout=log, stderr=log, creationflags=flags | 0x01000000)
+                p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags | 0x01000000)
             except OSError:
-                p = subprocess.Popen(args, env=env, stdin=stdin, stdout=log, stderr=log, creationflags=flags)
-        if OWN_PREFS:   # answer the "Enter the license method" question with "1) Maxon App"
-            p.stdin.write(b"1\n")
-            p.stdin.flush()
+                p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags)
         pid = p.pid
         with open(path(version, "proc.json"), "w", encoding="utf-8") as f:
             json.dump({"pid": pid, "created": created(pid), "version": version}, f)
@@ -377,7 +370,6 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("start")
     p.add_argument("--idle", type=float, default=60, help="quit by itself after this many idle minutes (0 = never)")
-    p.add_argument("--force", action="store_true", help="start even if the same Cinema 4D version is already open")
     sub.add_parser("stop")
     sub.add_parser("restart")
     sub.add_parser("status")
@@ -397,7 +389,7 @@ def main():
         alive = [v for v in VERSIONS if own_pid(v)]
         version = alive[0] if len(alive) == 1 else DEFAULT_VERSION
     if a.cmd == "start":
-        return start(version, a.idle, a.force)
+        return start(version, a.idle)
     if a.cmd == "stop":
         return stop(version)
     if a.cmd == "restart":
