@@ -558,8 +558,23 @@ def size(text):
     return w, h
 
 
+def gpu_free_mb():
+    """Free memory on the graphics card in MB, or None if nvidia-smi cannot tell."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, encoding="utf-8", timeout=5, creationflags=0x08000000).stdout
+        return min(int(n) for n in out.split())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def tool(version, a):
     """The commands that are one call to a helper in plugin/c4dbridge/bridge.py."""
+    if a.cmd == "render" and a.engine == "octane":
+        free = gpu_free_mb()
+        if free is not None and free < 3000:
+            say("warning: only %d MB free on the graphics card; another Octane (the user's Live Viewer, "
+                "another workbench) is using it, so this render may be very slow or fail" % free)
     code, args, timeout, label = tool_request(a)
     return run_request(version, {"code": code, "args": args, "private": True, "label": label}, timeout)
 

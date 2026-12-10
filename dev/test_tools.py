@@ -5,6 +5,7 @@
 Restarts the workbench first, so that the viewport pictures are taken in a fresh Cinema 4D.
 """
 import os
+import re
 import subprocess
 import sys
 import time
@@ -211,6 +212,15 @@ print(round((cam.GetMg().v3 - aim).GetLength(), 4))
     p = c4d("run", "-", stdin=undo)
     check("undoing a new camera goes back to the camera used before, and look_at aims right under a turned parent",
           p.returncode == 0 and p.stdout.split() == ["New", "MainCam", "None", "0.0"], (p.stdout + p.stderr).strip()[-200:])
+
+    log = os.path.join(os.environ["LOCALAPPDATA"], "c4d-bridge", "workbench-%s-test.log" % VERSION)
+    before = os.path.getsize(log)
+    p = c4d("render", out("tools_samples.png"), "--size", "160x90", "--samples", "24")
+    with open(log, "rb") as f:
+        f.seek(before)
+        seen = re.findall(rb"maxspp:\d+/(\d+)", f.read())
+    check("the samples asked for are the samples Octane renders with", p.returncode == 0 and seen and seen[-1] == b"24",
+          "maxspp %s" % (seen[-1].decode() if seen else "?"))
 
     p = c4d("render", out("tools_bad.gif"))
     check("an unsupported picture type is refused with a clear message", p.returncode == 1 and "unsupported picture type" in p.stderr)

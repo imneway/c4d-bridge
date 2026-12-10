@@ -271,7 +271,8 @@ def render(path, size=None, samples=None, engine="octane", doc=None):
     """Render the document to a picture file (.png, .jpg or .tif).
 
     size     (width, height); default: what the document's render setting says
-    samples  Octane "Max. samples"; default: what the document says
+    samples  Octane "Max. samples"; default: what the document says. Use a low number
+             (32 to 128) for checks: without it Octane may go up to thousands of samples
     engine   "octane", "standard", or "viewport": the quick picture that shot() takes
 
     The document's own render settings are left as they were. Can be cancelled while it
@@ -326,6 +327,11 @@ def render(path, size=None, samples=None, engine="octane", doc=None):
                 for bc, did, grp in vp.GetDescription(c4d.DESCFLAGS_DESC_NONE):
                     if bc[c4d.DESC_NAME] in ("Max. samples", "Max samples"):   # one per kernel
                         vp[did[0].id] = int(samples)
+                # Without "Override render settings (kernel, imager, post) for final renders"
+                # Octane 2027.1 takes the kernel of a final render from elsewhere and ignores
+                # the samples set here: renders ran with 4000 or 5000 samples (measured
+                # 2026-12-10). Only on the copy, so the document stays as it was.
+                vp[1005] = True
         if size:
             rd[c4d.RDATA_LOCKRATIO] = False   # or setting the width would change the height
             rd[c4d.RDATA_XRES], rd[c4d.RDATA_YRES] = float(size[0]), float(size[1])
