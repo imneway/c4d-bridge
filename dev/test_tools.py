@@ -178,7 +178,7 @@ o.light("Key", pos=(400, 600, -500), target=(0, 100, 0), power=12, size=(400, 40
 o.environment(color=(0.25, 0.3, 0.4))
 o.camera(pos=(0, 350, -1100), target=(0, 90, 0), focal=30)
 o.settings(kernel="pathtracing", samples=300, size=(640, 360))
-b = c4d.bitmaps.BaseBitmap(); b.InitWith(bridge.render(sys.argv[1])["path"])
+b = c4d.bitmaps.BaseBitmap(); b.InitWith(bridge.render(sys.argv[1], samples=300)["path"])
 def at(x, y): return tuple(b.GetPixel(x, y))
 print(at(151, 175), at(264, 175), at(489, 175), at(320, 300), b.GetBw(), b.GetBh())
 '''

@@ -446,6 +446,7 @@ if __name__ == "__main__" and ACTIVE:
     _srv.listen(8)
     _info["port"] = _srv.getsockname()[1]
     if LIVE:
+        bridge._host["note"] = _note
         live.host.update(drain=_drain, allowed=_allowed, allow=_allow, log=lambda: _live["log"],
                          backups=lambda: os.path.join(HOME, "backups"))
         live.register()

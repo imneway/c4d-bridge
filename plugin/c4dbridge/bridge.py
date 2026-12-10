@@ -16,6 +16,16 @@ For changes that the user should be able to take back with Ctrl+Z (live mode, `-
     bridge.insert(obj)            put a new object or material into the document
     bridge.change(obj)            call this BEFORE changing something that exists
     bridge.remove(obj)            take something out of the document
+
+Live mode without `--edit` only protects the open document. Anything else that changes
+something (writing or deleting files, Cinema 4D's preferences, other documents) counts as an
+edit all the same: send it with `--edit` and a note. The one exception, agreed with the user,
+is the Render Queue, which the queue helpers below may use at any time:
+
+    print(bridge.queue())                     what is in the Render Queue
+    bridge.queue_add(r"D:\\x.c4d", take="Neo")   add a file, optionally one of its takes
+    bridge.queue_start() / queue_stop()       start or stop rendering the queue
+    bridge.queue_remove(i)                    take job i out of the queue
 """
 import os
 import time
@@ -37,7 +47,8 @@ FORMATS = {".png": c4d.FILTER_PNG, ".jpg": c4d.FILTER_JPG, ".jpeg": c4d.FILTER_J
 # filled in by the receiver plugin: lets a render see a cancel and report its progress
 # Set by the receiver. "doc": the document the running script was given, when that is not
 # the open one (live mode hands scripts a copy); the helpers below then work on it too.
-_host = {"cancel": lambda: False, "progress": lambda fraction: None, "live": False, "doc": None}
+_host = {"cancel": lambda: False, "progress": lambda fraction: None, "live": False, "doc": None,
+         "note": lambda text: None}   # note: a line for the panel of the user's Cinema 4D
 
 
 def _doc(doc):
@@ -431,6 +442,57 @@ def save(path, doc=None):
     doc.SetDocumentPath(os.path.dirname(os.path.abspath(path)))
     doc.SetDocumentName(os.path.basename(path))
     return path
+
+
+# ---------------------------------------------------------------- Render Queue
+def queue():
+    """The jobs in the Render Queue, one line each: number, on/off, status, file, take,
+    render setting, time."""
+    br = c4d.documents.GetBatchRender()
+    jobs = br.GetJsonJobs() or []
+    rows = []
+    for i in range(br.GetElementCount()):
+        j = jobs[i] if i < len(jobs) else {}
+        rows.append("%-3d %-3s %-12s %s | take %s | %s | %s %s" % (
+            i, "on" if br.GetEnableElement(i) else "off", j.get("status", br.GetElementStatus(i)),
+            os.path.basename(br.GetElement(i)), br.GetActiveTakeName(i) or "-", br.GetActiveRenderSettingsName(i) or "-",
+            j.get("render_time", ""), j.get("message", "")))
+    return "\n".join(rows) or "(the Render Queue is empty)"
+
+
+def queue_add(path, take=None, enable=True):
+    """Add a .c4d file to the end of the Render Queue; `take`: the name of one of its takes
+    (else the file's active take). Returns the job number."""
+    br = c4d.documents.GetBatchRender()
+    n = br.GetElementCount()
+    if not br.AddFile(path, n):
+        raise IOError("could not add %s to the Render Queue" % path)
+    if take is not None:
+        names = br.GetAllTakeNames(n)
+        if take not in names:
+            br.DelFile(n)
+            raise ValueError("%s has no take %r; it has %s" % (os.path.basename(path), take, names))
+        br.SetActiveTakeIndex(n, names.index(take), False)
+    br.EnableElement(n, bool(enable))
+    _host["note"]("渲染队列：加入 %s%s" % (os.path.basename(path), "（Take %s）" % take if take else ""))
+    return n
+
+
+def queue_remove(index):
+    br = c4d.documents.GetBatchRender()
+    name = os.path.basename(br.GetElement(index))
+    br.DelFile(index)
+    _host["note"]("渲染队列：移除 %s" % name)
+
+
+def queue_start():
+    c4d.documents.GetBatchRender().SetRendering(c4d.BR_START)
+    _host["note"]("渲染队列：开始渲染")
+
+
+def queue_stop():
+    c4d.documents.GetBatchRender().SetRendering(c4d.BR_STOP)
+    _host["note"]("渲染队列：停止渲染")
 
 
 # ---------------------------------------------------------------- changes that can be undone

@@ -203,6 +203,14 @@ bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
     check("closing the panel window keeps the permission, it shows again when reopened, and a script without a note is called 一段脚本",
           "edits allowed" in s1 and p.stdout.startswith("True") and "查看：一段脚本" in p.stdout, (s1 + p.stdout + p.stderr).strip()[-300:])
 
+    code = ("import glob, os, sys\nf = max(glob.glob(os.path.join(sys.argv[1], '*.c4d')), key=os.path.getmtime)\n"
+            "n = bridge.queue_add(f)\nprint(bridge.queue())\nbridge.queue_remove(n)\n"
+            "print('panel:', ' / '.join(sys.modules['live'].host['log']()[-2:]))")
+    p = live("run", "-", os.path.join(cli.HOME, "backups"), stdin=code)
+    check("the Render Queue can be filled and emptied without --edit, and the panel says so",
+          p.returncode == 0 and "Untitled" in p.stdout and "渲染队列：加入" in p.stdout and "渲染队列：移除" in p.stdout,
+          (p.stdout + p.stderr).strip()[-300:])
+
     p = c4d("pull", timeout=400)
     check("pull copies the open scene into the workbench", p.returncode == 0 and "Cone [Cone]" in p.stdout, p.stderr.strip()[-200:])
 
