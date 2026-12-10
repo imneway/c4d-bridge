@@ -2,6 +2,8 @@
 open in the background and runs the Python sent to it.
 
     c4d start | stop | restart | status | log
+                                     stop / restart leave a workbench alone while it runs a job
+                                     (maybe for another session); --force ends it anyway
     c4d run script.py [args...]      run a file
     c4d run -c "print(doc)"          run a line of code
     c4d run -                        run code read from standard input
@@ -60,7 +62,12 @@ PLUGINS = os.path.join(os.path.dirname(HERE), "plugin")
 HOME = os.path.join(os.environ["LOCALAPPDATA"], "c4d-bridge")
 VERSIONS = ("2025", "2026")
 DEFAULT_VERSION = os.environ.get("C4D_BRIDGE_VERSION", "2025")
+# A workbench of its own, e.g. for tests, so that stopping or emptying it does not get in
+# the way of others using the shared one: C4D_BRIDGE_NAME=test gives "workbench-2025-test".
+NAME = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("C4D_BRIDGE_NAME", ""))
+SUFFIX = "-" + NAME if NAME else ""
 EXIT_TIMEOUT, EXIT_STUCK, EXIT_REFUSED = 124, 125, 3
+CMD = "stop"  # the command being run, for messages
 LIVE = None   # with --live: the state (port, token, pid, version) of the user's Cinema 4D to talk to
 
 
@@ -69,7 +76,7 @@ def exe(version):
 
 
 def path(version, kind):
-    return os.path.join(HOME, "workbench-%s.%s" % (version, kind))
+    return os.path.join(HOME, "workbench-%s%s.%s" % (version, SUFFIX, kind))
 
 
 def user_prefs(version):
@@ -265,7 +272,7 @@ def launch(version, idle_min):
     """Start Cinema 4D for the workbench. Returns an error text, or None when it is on its way."""
     if not os.path.exists(exe(version)):
         return "Cinema 4D %s is not installed at %s" % (version, exe(version))
-    prefs = prepare_prefs(version)
+    prefs = prepare_prefs(version, "prefs-%s" + SUFFIX)
     if not prefs:
         return "no settings folder of Cinema 4D %s with a licence choice found; open Cinema 4D %s normally once" % (version, version)
     remove(path(version, "json"), path(version, "proc.json"))
@@ -325,7 +332,7 @@ def start(version, idle_min=60, quiet=False):
     return 1
 
 
-def stop(version):
+def stop(version, force=False):
     pid = own_pid(version)
     if not pid:
         remove(path(version, "proc.json"), path(version, "json"))
@@ -333,6 +340,12 @@ def stop(version):
         return 0
     how = "stopped"
     s = status(version)
+    if s and s.get("busy") and not force:
+        say("workbench %s is running a job (%s, for %.0f s), perhaps for another session; left alone. "
+            "To end it anyway: c4d -V %s %s --force" % (version, s.get("what") or "?", s.get("busy_s") or 0, version, CMD))
+        return 1
+    with open(path(version, "stopped"), "w") as f:   # so that a job that was running learns why
+        f.write(str(time.time()))
     if s and not s["busy"]:
         try:
             ask(version, {"op": "quit"}, timeout=10)
@@ -460,8 +473,22 @@ def run(version, args):
     return run_request(version, request, timeout)
 
 
+def stopped_meanwhile(version, since):
+    """If a `c4d stop` or `restart` ended the workbench after `since`, a message saying so."""
+    try:
+        with open(path(version, "stopped")) as f:
+            when = float(f.read())
+    except (OSError, ValueError):
+        return None
+    if LIVE or when < since:
+        return None
+    return ("workbench %s was stopped by a `c4d stop` or `restart --force` (from another session?) "
+            "while it ran this job; run it again" % version)
+
+
 def run_request(version, request, timeout):
     request.update(op="run", id=uuid.uuid4().hex)
+    began = time.time()
     gone = "workbench %s went away while running the job; see %s" % (version, path(version, "log"))
     if LIVE:
         gone = "the Cinema 4D %s that was being talked to is gone" % LIVE["version"]
@@ -483,7 +510,7 @@ def run_request(version, request, timeout):
             except OSError:
                 reply = None
         if reply is None:
-            say(gone)
+            say(stopped_meanwhile(version, began) or gone)
             return 1
         if not reply.get("retry") or attempt == 2:
             code = emit(reply)
@@ -515,7 +542,7 @@ def give_up(version, job_id, sock, buf, timeout, gone):
         return EXIT_TIMEOUT
     say("the job is inside a single long Cinema 4D call and cannot be interrupted. " +
         ("It is the user's Cinema 4D: wait for it (c4d status)." if LIVE else
-         "Wait for it (c4d status) or give it up with: c4d -V %s restart" % version))
+         "Wait for it (c4d status) or give it up with: c4d -V %s restart --force" % version))
     return EXIT_STUCK
 
 
@@ -656,8 +683,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("start")
     p.add_argument("--idle", type=float, default=60, help="quit by itself after this many idle minutes (0 = never)")
-    sub.add_parser("stop")
-    sub.add_parser("restart")
+    for name in ("stop", "restart"):
+        sub.add_parser(name).add_argument("--force", action="store_true", help="also while it runs a job")
     sub.add_parser("status")
     sub.add_parser("reset")
     sub.add_parser("cancel")
@@ -714,11 +741,12 @@ def main():
         version = alive[0] if len(alive) == 1 else DEFAULT_VERSION
     if a.cmd == "start":
         return start(version, a.idle)
+    global CMD
+    CMD = a.cmd
     if a.cmd == "stop":
-        return stop(version)
+        return stop(version, a.force)
     if a.cmd == "restart":
-        stop(version)
-        return start(version)
+        return stop(version, a.force) or start(version)
     if a.cmd == "status":
         return show_status()
     if a.cmd == "log":

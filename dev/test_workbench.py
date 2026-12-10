@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+os.environ["C4D_BRIDGE_NAME"] = "test"   # a workbench of its own: never stop the one other sessions use
+
 VERSION = sys.argv[1] if len(sys.argv) > 1 else "2025"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = [sys.executable, os.path.join(ROOT, "cli", "c4d_cli.py"), "-V", VERSION]
@@ -107,7 +109,7 @@ try:
           p.returncode == 124 and "before it started" in p.stderr and front.communicate()[0].strip() == "front finished"
           and not os.path.exists(os.path.join(OUT, "must_not_exist.txt")), p.stderr.strip().splitlines()[-2] if p.stderr.strip() else "")
 
-    state = json.load(open(os.path.join(HOME, "workbench-%s.json" % VERSION), encoding="utf-8"))
+    state = json.load(open(os.path.join(HOME, "workbench-%s-test.json" % VERSION), encoding="utf-8"))
     with socket.create_connection(("127.0.0.1", state["port"]), timeout=5) as s:
         s.sendall(b'{"op": "run", "code": "print(1)", "token": "not the token"}\n')
         answer = s.recv(4096).decode()
@@ -150,14 +152,18 @@ print(res, shades, round(time.time() - t, 1))
     check("reset forgets variables and gives one empty document", p.returncode == 0 and q.stdout.split() == ["False", "0", "True", "True"], q.stdout.strip() + q.stderr.strip()[-200:])
 
     p = c4d("run", "-t", "2", "-c", "import time; time.sleep(60)")
-    check("a job stuck inside one long call is reported as such", p.returncode == 125 and "restart" in p.stderr)
-    p = c4d("restart")
+    check("a job stuck inside one long call is reported as such", p.returncode == 125 and "restart --force" in p.stderr)
+    p = c4d("stop")
+    q = c4d("status")
+    check("stop leaves a workbench alone while it runs a job (it may be another session's)",
+          p.returncode == 1 and "--force" in p.stderr and running(), p.stderr.strip()[-160:])
+    p = c4d("restart", "--force")
     q = c4d("run", "-c", "print('back')")
     check("restart recovers from a stuck job", p.returncode == 0 and "killed" in p.stderr and q.stdout.strip() == "back", "%.0fs" % p.seconds)
 
     p = c4d("stop")
     check("stop quits Cinema 4D cleanly", "stopped" in p.stderr and not running()
-          and not os.path.exists(os.path.join(HOME, "workbench-%s.json" % VERSION)), "%.0fs" % p.seconds)
+          and not os.path.exists(os.path.join(HOME, "workbench-%s-test.json" % VERSION)), "%.0fs" % p.seconds)
 
     c4d("start", "--idle", "0.1")
     time.sleep(20)

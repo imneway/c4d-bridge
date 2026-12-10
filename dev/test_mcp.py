@@ -6,6 +6,8 @@ import subprocess
 import sys
 import time
 
+os.environ["C4D_BRIDGE_NAME"] = "test"   # a workbench of its own: never stop the one other sessions use
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(os.path.dirname(HERE), "mcp", "c4d_mcp.py")
 OUT = os.path.join(HERE, "out")
@@ -19,6 +21,8 @@ def check(name, ok, detail=""):
         failed.append(name)
 
 
+# the test workbench goes away by itself 10 minutes after the test
+subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "cli", "c4d_cli.py"), "-V", VERSION, "start", "--idle", "10"], capture_output=True)
 server = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 counter = [0]
 answers = {}

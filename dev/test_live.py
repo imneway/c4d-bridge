@@ -16,6 +16,8 @@ import sys
 import time
 from ctypes import wintypes
 
+os.environ["C4D_BRIDGE_NAME"] = "test"   # a workbench of its own: never stop the one other sessions use
+
 VERSION = ([a for a in sys.argv[1:] if not a.startswith("-")] or ["2025"])[0]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "cli"))

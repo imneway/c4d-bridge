@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 
+os.environ["C4D_BRIDGE_NAME"] = "test"   # a workbench of its own: never stop the one other sessions use
+
 VERSION = sys.argv[1] if len(sys.argv) > 1 else "2025"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = [sys.executable, os.path.join(ROOT, "cli", "c4d_cli.py"), "-V", VERSION]
@@ -66,7 +68,7 @@ r = 150.0
 
 try:
     c4d("stop")
-    c4d("start")
+    c4d("start", "--idle", "10")   # the test workbench goes away by itself afterwards
     c4d("run", "-", stdin=BUILD)
 
     p = c4d("scene")
