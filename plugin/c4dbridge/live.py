@@ -83,10 +83,6 @@ class Panel(gui.GeDialog):
             c4d.storage.ShowInFinder(folder, True)
         return True
 
-    def DestroyWindow(self):
-        # the switch is never on without being visible
-        host["allow"](False)
-
 
 class OpenPanel(plugins.CommandData):
     def Execute(self, doc):

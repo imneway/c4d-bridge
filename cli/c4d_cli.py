@@ -458,7 +458,9 @@ def parse_run(args):
         file, rest = os.path.abspath(rest[0]), rest[1:]
         with open(file, encoding="utf-8-sig") as f:
             code = f.read()
-    first = (code.strip().splitlines() or [""])[0].lstrip("# ")[:60]   # what the panel shows without --note
+    # what the panel shows without --note: a first line that is a comment, else just "一段脚本"
+    first = (code.strip().splitlines() or [""])[0]
+    first = first.lstrip("# ")[:60] if first.startswith("#") else "一段脚本"
     request = {"code": code, "args": rest, "edit": edit, "label": note or (os.path.basename(file) if file else first)}
     if file:
         request["file"] = file

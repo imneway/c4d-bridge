@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 os.environ["C4D_BRIDGE_NAME"] = "test"   # a workbench of its own: never stop the one other sessions use
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -92,8 +93,12 @@ print("built", len(doc.GetObjects()))
     check("c4d_render returns the Octane picture and writes it where asked", not bad and images and os.path.exists(file), "%.1fs  %s" % (s, text[-120:]))
     bad, text, _, _ = tool("c4d_run", code="raise ValueError('on purpose')")
     check("an error comes back as an error, with its message and exit code", bad and "on purpose" in text and "[exit code 1" in text, text[-160:])
-    bad, text, _, _ = tool("c4d_run", code="print(1)", live=True, edit=True, note="测试")
-    check("live without an open Cinema 4D says so instead of hanging", bad, text[-160:])
+    # Only when no Cinema 4D of this version is open: this test must never reach the user's.
+    listed = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "cli", "c4d_cli.py"), "status"],
+                            capture_output=True, encoding="utf-8").stdout
+    if "live %s" % VERSION not in listed:
+        bad, text, _, _ = tool("c4d_scene", live=True)
+        check("live without an open Cinema 4D says so instead of hanging", bad and "no open Cinema 4D" in text, text[-160:])
     bad, text, _, _ = tool("c4d_run", code="n = doc.InsertObject(c4d.BaseObject(c4d.Onull)); doc.GetFirstObject().SetName('---LIGHTS---')")
     bad, text, _, _ = tool("c4d_describe", name="---LIGHTS---", find="-")
     check("names and search words that start with a dash are not taken for options", not bad and "---LIGHTS---" in text, text[-160:])

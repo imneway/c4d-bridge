@@ -41,7 +41,7 @@ TOOLS = [
     tool("c4d_run", "Run Python in Cinema 4D and get back what it printed and any error. Names ready: c4d, doc, bridge.",
          {"code": {"type": "string"}, "version": VERSION, "live": LIVE,
           "edit": {"type": "boolean", "description": "live only: change the user's real scene (needs their permission in the panel)"},
-          "note": {"type": "string", "description": "live edit only: what is being done, in Chinese, shown to the user"},
+          "note": {"type": "string", "description": "live: what is being done, in Chinese, shown to the user in the panel (required in spirit for edit=true)"},
           "timeout": {"type": "number", "description": "seconds before the script is interrupted (default 300, live 30)"}},
          ["code"]),
     tool("c4d_scene", "Summary of the document: render settings, camera, objects with positions and tags, materials and where they are used.",

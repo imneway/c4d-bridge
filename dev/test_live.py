@@ -193,6 +193,16 @@ bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
     check("the panel shows the switch and what was done, in the user's words",
           p.stdout.startswith("True") and "修改：加一个立方体和一个球" in p.stdout and "已拒绝修改（开关未打开）" in p.stdout, p.stderr.strip()[-200:])
 
+    live("run", "-c", "print(1)")
+    live("run", "-c", "import sys; sys.modules['live']._panel.Close()")
+    time.sleep(1)
+    s1 = c4d("status").stdout
+    live("run", "-c", "c4d.CallCommand(%d)" % 1000007)
+    time.sleep(1.5)
+    p = live("run", "-c", "import sys; p = sys.modules['live']._panel; print(p.GetBool(1001)); print(p.GetString(1002))")
+    check("closing the panel window keeps the permission, it shows again when reopened, and a script without a note is called 一段脚本",
+          "edits allowed" in s1 and p.stdout.startswith("True") and "查看：一段脚本" in p.stdout, (s1 + p.stdout + p.stderr).strip()[-300:])
+
     p = c4d("pull", timeout=400)
     check("pull copies the open scene into the workbench", p.returncode == 0 and "Cone [Cone]" in p.stdout, p.stderr.strip()[-200:])
 
