@@ -444,6 +444,18 @@ def save(path, doc=None):
     return path
 
 
+# ---------------------------------------------------------------- the user's language
+_zh = []
+
+
+def tr(zh, en):
+    """`zh` when Cinema 4D runs in Chinese, else `en`: what the user reads follows the language
+    of Cinema 4D (only Chinese and English)."""
+    if not _zh:
+        _zh.append(any("\u4e00" <= ch <= "\u9fff" for ch in c4d.GetObjectName(c4d.Ocube)))
+    return zh if _zh[0] else en
+
+
 # ---------------------------------------------------------------- Render Queue
 def queue():
     """The jobs in the Render Queue, one line each: number, on/off, status, file, take,
@@ -474,7 +486,8 @@ def queue_add(path, take=None, enable=True):
             raise ValueError("%s has no take %r; it has %s" % (os.path.basename(path), take, names))
         br.SetActiveTakeIndex(n, names.index(take), False)
     br.EnableElement(n, bool(enable))
-    _host["note"]("渲染队列：加入 %s%s" % (os.path.basename(path), "（Take %s）" % take if take else ""))
+    _host["note"](tr("渲染队列：加入 %s%s", "Render Queue: added %s%s") % (
+        os.path.basename(path), (tr("（Take %s）", " (take %s)") % take) if take else ""))
     return n
 
 
@@ -482,17 +495,17 @@ def queue_remove(index):
     br = c4d.documents.GetBatchRender()
     name = os.path.basename(br.GetElement(index))
     br.DelFile(index)
-    _host["note"]("渲染队列：移除 %s" % name)
+    _host["note"](tr("渲染队列：移除 %s", "Render Queue: removed %s") % name)
 
 
 def queue_start():
     c4d.documents.GetBatchRender().SetRendering(c4d.BR_START)
-    _host["note"]("渲染队列：开始渲染")
+    _host["note"](tr("渲染队列：开始渲染", "Render Queue: started"))
 
 
 def queue_stop():
     c4d.documents.GetBatchRender().SetRendering(c4d.BR_STOP)
-    _host["note"]("渲染队列：停止渲染")
+    _host["note"](tr("渲染队列：停止渲染", "Render Queue: stopped"))
 
 
 # ---------------------------------------------------------------- changes that can be undone

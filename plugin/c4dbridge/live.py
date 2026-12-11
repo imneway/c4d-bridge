@@ -10,17 +10,18 @@ plumbing and the window.
 import os
 import c4d
 from c4d import gui, plugins
+from bridge import tr
 
 # Maxon "testing only" numbers; a number of our own has to be requested from Maxon before
 # this is given to anybody else. gsg-asset-browser uses 1000008 and 1000009.
 PUMP_ID = 1000006
 PANEL_ID = 1000007
 
-CHECK_ALLOW = 1001
+SWITCH_ALLOW = 1001
 TEXT_LOG = 1002
 BUTTON_BACKUPS = 1003
 LINES = 30
-EMPTY = "Claude 查看或修改这个场景时，会一条条记在这里。"
+
 
 host = {}      # filled in by c4dbridge.pyp: "drain" (run waiting jobs), "allowed" (is the switch
                # on), "allow" (set the switch), "log" (list of lines for the panel),
@@ -46,16 +47,101 @@ def wake():
     c4d.SpecialEventAdd(PUMP_ID)
 
 
+# the big "allow edits" switch
+SWITCH_H = 84                      # height in the dialog's units
+
+
+
+def switch_bitmap(w, h, on, scale=2, bg=(51, 51, 51)):
+    """The switch as a picture of w x h units, drawn `scale` times as fine (for sharp edges on
+    high-resolution screens): a card with a sliding toggle, and below it what it is for."""
+    S = scale * 3                  # drawn three times larger again, then shrunk: smooth edges
+    W, H = w * S, h * S
+    cm = c4d.bitmaps.GeClipMap()
+    cm.Init(W, H, 32)
+    cm.BeginDraw()
+
+    def fill(color, x1, y1, x2, y2, r):      # rectangle with round corners of radius r
+        cm.SetColor(*color)
+        cm.FillRect(x1 + r, y1, x2 - r, y2)
+        cm.FillRect(x1, y1 + r, x2, y2 - r)
+        for cx, cy in ((x1, y1), (x2 - 2 * r, y1), (x1, y2 - 2 * r), (x2 - 2 * r, y2 - 2 * r)):
+            cm.FillEllipse(cx, cy, cx + 2 * r, cy + 2 * r)
+
+    fill(bg, 0, 0, W - 1, H - 1, 0)
+    card = (34, 92, 58) if on else (66, 66, 66)
+    fill(card, 0, 0, W - 1, H - 1, 8 * S)
+    font = c4d.bitmaps.GeClipMap.GetDefaultFont(c4d.GE_FONT_DEFAULT_SYSTEM)
+    cm.SetFont(font, 14 * S)
+    cm.SetColor(255, 255, 255)
+    text_h = cm.TextHeight()
+    th, tw, gap = 26 * S, 48 * S, 9 * S                       # the toggle, above the text
+    ty = (H - th - gap - text_h) // 2
+    tx = (W - tw) // 2
+    fill((63, 185, 110) if on else (110, 110, 110), tx, ty, tx + tw, ty + th, th // 2)
+    k = th - 6 * S                                            # its knob
+    kx = tx + tw - 3 * S - k if on else tx + 3 * S
+    cm.SetColor(255, 255, 255)
+    cm.FillEllipse(kx, ty + 3 * S, kx + k, ty + 3 * S + k)
+    cm.SetColor(*((255, 255, 255) if on else (200, 200, 200)))
+    text = tr("允许 Agent 编辑场景", "Allow agent to edit scene")
+    cm.TextAt((W - cm.TextWidth(text)) // 2, ty + th + gap, text)
+    cm.EndDraw()
+    big = cm.GetBitmap()
+    small = c4d.bitmaps.BaseBitmap()
+    small.Init(w * scale, h * scale, 24)
+    big.ScaleIt(small, 256, True, False)
+    return small
+
+
+class Switch(gui.GeUserArea):
+    """A large on/off switch; a click turns it over."""
+
+    def __init__(self):
+        super().__init__()
+        self.on = False
+        self._pic = None           # (width, on, bitmap)
+
+    def GetMinSize(self):
+        return 240, SWITCH_H
+
+    def set(self, on):
+        if on != self.on:
+            self.on = on
+            self.Redraw()
+
+    def DrawMsg(self, x1, y1, x2, y2, msg):
+        self.OffScreenOn()
+        w, h = self.GetWidth(), self.GetHeight()
+        if not self._pic or self._pic[:2] != (w, self.on):
+            c = gui.GetGuiWorldColor(c4d.COLOR_BG)
+            bg = (int(c.x * 255), int(c.y * 255), int(c.z * 255))
+            self._pic = (w, self.on, switch_bitmap(w, h, self.on, bg=bg))
+        pic = self._pic[2]
+        self.DrawBitmap(pic, 0, 0, w, h, 0, 0, pic.GetBw(), pic.GetBh(), c4d.BMP_NORMALSCALED)
+
+    def InputEvent(self, msg):
+        if msg[c4d.BFM_INPUT_DEVICE] == c4d.BFM_INPUT_MOUSE and msg[c4d.BFM_INPUT_CHANNEL] == c4d.BFM_INPUT_MOUSELEFT:
+            host["allow"](not host["allowed"]())
+            self.set(host["allowed"]())
+        return True
+
+
 class Panel(gui.GeDialog):
+    def __init__(self):
+        super().__init__()
+        self.switch = Switch()
+
     def CreateLayout(self):
         self.SetTitle("Claude Bridge")
         self.GroupBegin(0, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, cols=1)
         self.GroupBorderSpace(10, 10, 10, 10)
         self.GroupSpace(0, 8)
-        self.AddCheckbox(CHECK_ALLOW, c4d.BFH_LEFT, 0, 0, "允许 Claude 修改这个场景")
+        self.AddUserArea(SWITCH_ALLOW, c4d.BFH_SCALEFIT, 0, SWITCH_H)
+        self.AttachUserArea(self.switch, SWITCH_ALLOW)
         self.AddMultiLineEditText(TEXT_LOG, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 320, 120,
                                   c4d.DR_MULTILINE_READONLY | c4d.DR_MULTILINE_WORDWRAP)
-        self.AddButton(BUTTON_BACKUPS, c4d.BFH_LEFT, 0, 0, "打开修改前的备份")
+        self.AddButton(BUTTON_BACKUPS, c4d.BFH_LEFT, 0, 0, tr("打开修改前的备份", "Open backups made before edits"))
         self.GroupEnd()
         return True
 
@@ -65,8 +151,9 @@ class Panel(gui.GeDialog):
         return True
 
     def Refresh(self):
-        self.SetBool(CHECK_ALLOW, host["allowed"]())
-        text = "\n".join(reversed(host["log"]()[-LINES:])) or EMPTY   # newest first
+        self.switch.set(host["allowed"]())
+        text = "\n".join(reversed(host["log"]()[-LINES:])) or tr(   # newest first
+            "Agent 查看或修改这个场景时，会一条条记在这里。", "What agents look at or change in this scene is listed here.")
         if text != self.GetString(TEXT_LOG):
             self.SetString(TEXT_LOG, text)
 
@@ -74,10 +161,7 @@ class Panel(gui.GeDialog):
         self.Refresh()
 
     def Command(self, id, msg):
-        if id == CHECK_ALLOW:
-            host["allow"](self.GetBool(CHECK_ALLOW))
-            self.Refresh()
-        elif id == BUTTON_BACKUPS:
+        if id == BUTTON_BACKUPS:
             folder = host["backups"]()
             os.makedirs(folder, exist_ok=True)
             c4d.storage.ShowInFinder(folder, True)
@@ -100,4 +184,4 @@ class OpenPanel(plugins.CommandData):
 
 def register():
     plugins.RegisterMessagePlugin(PUMP_ID, "Claude Bridge", 0, Pump())
-    plugins.RegisterCommandPlugin(PANEL_ID, "Claude Bridge", 0, None, "Claude 能否修改场景，以及它做过什么", OpenPanel())
+    plugins.RegisterCommandPlugin(PANEL_ID, "Claude Bridge", 0, None, tr("Agent 能否编辑场景，以及它做过什么", "Whether agents may edit the scene, and what they did"), OpenPanel())

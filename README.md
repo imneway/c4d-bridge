@@ -3,7 +3,7 @@
 Lets an AI agent (Claude Code, or any MCP client) drive Cinema 4D quickly on Windows.
 
 - **Workbench**: a background Cinema 4D without a window starts on the first call and keeps its scene between calls; a script runs in about 0.1 s instead of the 10+ s of starting `c4dpy` each time.
-- **Live mode**: reads the Cinema 4D you have open. It changes your scene only after you tick "allow edits" in the Claude Bridge panel; every change is one Ctrl+Z and a backup is saved first.
+- **Live mode**: reads the Cinema 4D you have open. It changes your scene only after you turn on the switch in the Claude Bridge panel; every change is one Ctrl+Z and a backup is saved first.
 - **Octane helpers**: renders with a chosen size and sample count, ready-made materials, lights, environment and camera.
 - **MCP server** with the same tools; pictures come back inline.
 

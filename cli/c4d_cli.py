@@ -24,8 +24,8 @@ open in the background and runs the Python sent to it.
 Inside scripts the same helpers are available as `bridge` (see plugin/c4dbridge/bridge.py).
 
 Add -V 2026 (before the command) to pick the Cinema 4D version; the default is the newest one
-installed (or C4D_BRIDGE_VERSION). A Cinema 4D outside Program Files: set C4D_BRIDGE_C4D_2026
-to the path of its Cinema 4D.exe.
+installed (or C4D_BRIDGE_VERSION). Cinema 4D is looked for in Program Files; one installed
+elsewhere: `c4d locate` (pick its Cinema 4D.exe in a file dialog) or `c4d locate PATH`.
 
 Live mode: the same commands, sent to the Cinema 4D the user is working in (once the plugin
 is installed there). Add --live before the command:
@@ -64,10 +64,22 @@ PLUGINS = os.path.join(os.path.dirname(HERE), "plugin")
 HOME = os.path.join(os.environ["LOCALAPPDATA"], "c4d-bridge")
 
 
+CONFIG = os.path.join(HOME, "config.json")   # {"c4d": {"2026": path of Cinema 4D.exe}}, from `c4d locate`
+
+
+def read_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def find_installed():
     """{version: path of Cinema 4D.exe} for every Cinema 4D found: the "Maxon Cinema 4D 2026"
-    style folders in Program Files, and C4D_BRIDGE_C4D_<version>=<path of Cinema 4D.exe> for
-    one installed elsewhere (that also overrides what was found)."""
+    style folders in Program Files; then the ones picked with `c4d locate`, and
+    C4D_BRIDGE_C4D_<version>=<path of Cinema 4D.exe>, which override what was found."""
     found = {}
     roots = {os.environ.get(k) for k in ("ProgramW6432", "ProgramFiles")} - {None}
     for root in roots:
@@ -75,6 +87,9 @@ def find_installed():
             m = re.match(r"Maxon Cinema 4D (\d{4})$", d)
             if m and os.path.exists(os.path.join(root, d, "Cinema 4D.exe")):
                 found[m.group(1)] = os.path.join(root, d, "Cinema 4D.exe")
+    for v, p in (read_config().get("c4d") or {}).items():
+        if os.path.exists(p):
+            found[v] = p
     for k, v in os.environ.items():
         m = re.match(r"C4D_BRIDGE_C4D_(\d{4})$", k.upper())
         if m and v:
@@ -93,6 +108,105 @@ SUFFIX = "-" + NAME if NAME else ""
 EXIT_TIMEOUT, EXIT_STUCK, EXIT_REFUSED = 124, 125, 3
 CMD = "stop"  # the command being run, for messages
 LIVE = None   # with --live: the state (port, token, pid, version) of the user's Cinema 4D to talk to
+
+
+def exe_version(path):
+    """The year in the version of a Cinema 4D.exe ("2026" for 2026.3.2), or None."""
+    v = ctypes.windll.version
+    size = v.GetFileVersionInfoSizeW(path, None)
+    buf = ctypes.create_string_buffer(size)
+    p, n = ctypes.c_void_p(), ctypes.c_uint()
+    if not size or not v.GetFileVersionInfoW(path, 0, size, buf) or not v.VerQueryValueW(buf, "\\", ctypes.byref(p), ctypes.byref(n)):
+        return None
+    major = ctypes.cast(p, ctypes.POINTER(ctypes.c_uint32 * 13)).contents[2] >> 16   # dwFileVersionMS
+    return str(major) if 2000 < major < 2100 else None
+
+
+def locate(path=None, version=None):
+    """Remember where a Cinema 4D is installed: the path given, else one picked in a file dialog."""
+    if not path:
+        import tkinter
+        from tkinter import filedialog
+        root = tkinter.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        path = filedialog.askopenfilename(parent=root, title="选择 Cinema 4D.exe" if zh() else "Pick Cinema 4D.exe",
+                                          filetypes=[("Cinema 4D", "Cinema 4D.exe"), ("Programs", "*.exe")])
+        root.destroy()
+        if not path:
+            say("nothing picked")
+            return 1
+    path = os.path.normpath(path)
+    if os.path.isdir(path):
+        path = os.path.join(path, "Cinema 4D.exe")
+    if not os.path.isfile(path) or os.path.basename(path).lower() != "cinema 4d.exe":
+        say("%s is not a Cinema 4D.exe" % path)
+        return 1
+    found = exe_version(path) or version
+    if not found:
+        say("could not tell the version of %s; add it: c4d -V 2026 locate \"%s\"" % (path, path))
+        return 1
+    config = read_config()
+    config.setdefault("c4d", {})[found] = path
+    os.makedirs(HOME, exist_ok=True)
+    with open(CONFIG, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=1)
+    INSTALLED[found] = path
+    say("Cinema 4D %s: %s" % (found, path))
+    return 0
+
+
+def typed_by_person():
+    """True when the command was typed in a console window (not run by a program, and not with
+    its input from NUL, which also counts as a terminal to isatty)."""
+    try:
+        import msvcrt
+        mode = wintypes.DWORD()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()), ctypes.byref(mode)))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def zh():
+    """Whether Windows shows its menus in Chinese; the windows of this tool then do too."""
+    try:
+        return ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x04
+    except (OSError, AttributeError):
+        return False
+
+
+def offer_locate(version):
+    """A small window that says Cinema 4D was not found, with "pick" and "cancel". True when
+    the user picked one."""
+    import tkinter
+    root = tkinter.Tk()
+    root.title("c4d-bridge")
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+    choice = []
+    text = ("没有找到 Cinema 4D %s。\n\n它通常装在 %s。\n如果装在别的地方，请选择它的 Cinema 4D.exe，之后会记住。" if zh() else
+            "Cinema 4D %s was not found.\n\nIt is usually installed in %s.\nIf it is somewhere else, pick its Cinema 4D.exe; it will be remembered.")
+    tkinter.Label(root, justify="left", padx=20, pady=16, text=text % (version, os.path.dirname(exe(version)))).pack()
+    row = tkinter.Frame(root, padx=16, pady=12)
+    row.pack(fill="x")
+    tkinter.Button(row, text="取消" if zh() else "Cancel", width=10, command=root.destroy).pack(side="right")
+    tkinter.Button(row, text="选择 Cinema 4D.exe…" if zh() else "Pick Cinema 4D.exe…", default="active",
+                   command=lambda: (choice.append(1), root.destroy())).pack(side="right", padx=8)
+    root.bind("<Escape>", lambda e: root.destroy())
+    root.eval("tk::PlaceWindow . center")
+    root.mainloop()
+    return bool(choice) and locate() == 0
+
+
+def not_found(version):
+    """The message for a Cinema 4D that is not where it was looked for. When a person typed the
+    command, a window offers to pick it."""
+    if typed_by_person():
+        if offer_locate(version) and version in INSTALLED:
+            return None
+        return "Cinema 4D %s not picked. To pick it later: c4d locate" % version
+    return ("Cinema 4D %s not found (looked for %s). If it is installed elsewhere, run `c4d locate` and "
+            "pick its Cinema 4D.exe in the file dialog that opens, or `c4d locate \"PATH\"`" % (version, exe(version)))
 
 
 def exe(version):
@@ -295,8 +409,9 @@ def status(version):
 def launch(version, idle_min):
     """Start Cinema 4D for the workbench. Returns an error text, or None when it is on its way."""
     if not os.path.exists(exe(version)):
-        return ("Cinema 4D %s is not installed at %s; if it is somewhere else, set C4D_BRIDGE_C4D_%s "
-                "to the path of its Cinema 4D.exe" % (version, exe(version), version))
+        err = not_found(version)
+        if err:
+            return err
     prefs = prepare_prefs(version, "prefs-%s" + SUFFIX)
     if not prefs:
         return "no settings folder of Cinema 4D %s with a licence choice found; open Cinema 4D %s normally once" % (version, version)
@@ -483,9 +598,10 @@ def parse_run(args):
         file, rest = os.path.abspath(rest[0]), rest[1:]
         with open(file, encoding="utf-8-sig") as f:
             code = f.read()
-    # what the panel shows without --note: a first line that is a comment, else just "一段脚本"
+    # what the panel shows without --note: a first line that is a comment, else nothing (the
+    # panel then says "a script" in the language of Cinema 4D)
     first = (code.strip().splitlines() or [""])[0]
-    first = first.lstrip("# ")[:60] if first.startswith("#") else "一段脚本"
+    first = first.lstrip("# ")[:60] if first.startswith("#") else ""
     request = {"code": code, "args": rest, "edit": edit, "label": note or (os.path.basename(file) if file else first)}
     if file:
         request["file"] = file
@@ -571,6 +687,12 @@ def give_up(version, job_id, sock, buf, timeout, gone):
         ("It is the user's Cinema 4D: wait for it (c4d status)." if LIVE else
          "Wait for it (c4d status) or give it up with: c4d -V %s restart --force" % version))
     return EXIT_STUCK
+
+
+def year(text):
+    if not re.match(r"20\d\d$", text):
+        raise argparse.ArgumentTypeError("%r is not a Cinema 4D version such as 2026" % text)
+    return text
 
 
 def size(text):
@@ -720,7 +842,8 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="c4d", description="Drive a Cinema 4D workbench.")
-    ap.add_argument("-V", "--version", choices=VERSIONS, help="Cinema 4D version (default %s)" % DEFAULT_VERSION)
+    ap.add_argument("-V", "--version", type=year, help="Cinema 4D version, e.g. 2026 (default %s; found: %s)"
+                    % (DEFAULT_VERSION, ", ".join(VERSIONS)))
     ap.add_argument("--live", action="store_true", help="talk to the Cinema 4D the user is working in, not to the workbench")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("start")
@@ -750,6 +873,7 @@ def main():
         sub.add_parser(name).add_argument("file")
     for name in ("pull", "install", "uninstall"):
         sub.add_parser(name)
+    sub.add_parser("locate", help="where Cinema 4D is installed, if not in Program Files").add_argument("path", nargs="?")
     argv, run_args = sys.argv[1:], []
     i = 0
     while i < len(argv) and argv[i].startswith("-"):
@@ -759,6 +883,8 @@ def main():
     a = ap.parse_args(argv)
 
     global LIVE
+    if a.cmd == "locate":
+        return locate(a.path, a.version)
     if a.cmd == "pull":
         return pull(a.version)
     if a.live and a.cmd == "render":

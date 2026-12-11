@@ -215,6 +215,10 @@ _SHUTTING_DOWN = {"ok": False, "retry": True, "out": "", "err": "the workbench i
 
 
 # ---------------------------------------------------------------- live mode
+def tr(zh, en):
+    return bridge.tr(zh, en)
+
+
 def _note(text):
     """A line for the panel."""
     _live["log"].append("%s  %s" % (time.strftime("%H:%M"), text))
@@ -228,14 +232,14 @@ def _allowed():
     if _live["allow"] and doc is not None and doc.IsAlive() and doc == c4d.documents.GetActiveDocument():
         return True
     if _live["allow"]:
-        _note("换了文档，允许修改已自动关闭")
+        _note(tr("换了文档，允许编辑已自动关闭", "Another document is active: editing was switched off"))
     _live.update(allow=False, doc=None)
     return False
 
 
 def _allow(on):
     if bool(on) != _live["allow"]:
-        _note("允许修改：开" if on else "允许修改：关")
+        _note(tr("允许编辑：开", "Editing allowed: on") if on else tr("允许编辑：关", "Editing allowed: off"))
     _live.update(allow=bool(on), doc=c4d.documents.GetActiveDocument() if on else None)
 
 
@@ -261,7 +265,7 @@ def _copy_to(doc, folder, keep):
 def _run_live(job):
     """One script in the user's Cinema 4D. See the rules at the top of this file."""
     real = c4d.documents.GetActiveDocument()
-    label = job.get("label") or "脚本"
+    label = job.get("label") or tr("一段脚本", "a script")
     if not job.get("edit"):
         copy = real.GetClone(c4d.COPYFLAGS_DOCUMENT)
         if copy is None:      # never fall back to the real document
@@ -275,20 +279,21 @@ def _run_live(job):
             job["reply"]["touched"] = True
             job["reply"]["err"] = (job["reply"].get("err") or "") + \
                 "WARNING: this script was not sent with --edit, yet it reached the open document instead of its copy and may have changed it\n"
-            _note("注意：只读脚本碰了原场景：" + label)
+            _note(tr("注意：只读脚本碰了原场景：", "Note: a read-only script reached the scene: ") + label)
             c4d.EventAdd()
         else:
-            _note("查看：" + label)
+            _note(tr("查看：", "Looked: ") + label)
         return
     if not _allowed():
-        job["reply"] = {"ok": False, "refused": True, "err": "edits are not allowed: the user has to tick "
-                        "\"允许 Claude 修改这个场景\" in the Claude Bridge panel (Extensions menu) of this document\n"}
-        _note("已拒绝修改（开关未打开）：" + label)
+        job["reply"] = {"ok": False, "refused": True, "err": "edits are not allowed: the user has to turn on the switch "
+                        "\"允许 Agent 编辑场景\" (in English: \"Allow agent to edit scene\") at the top of the Claude Bridge panel (Extensions menu) of this "
+                        "document; it turns green\n"}
+        _note(tr("已拒绝修改（开关未打开）：", "Edit refused (switch is off): ") + label)
         return
     backup = _copy_to(real, "backups", 10)
     if not backup:
         job["reply"] = {"ok": False, "err": "no backup copy could be saved, so nothing was changed\n"}
-        _note("已拒绝修改（备份失败）：" + label)
+        _note(tr("已拒绝修改（备份失败）：", "Edit refused (backup failed): ") + label)
         return
     real.StartUndo()
     try:
@@ -301,7 +306,7 @@ def _run_live(job):
             except KeyboardInterrupt:
                 pass
     job["reply"]["backup"] = backup
-    _note("修改：%s%s" % (label, "" if job["reply"].get("ok") else "（出错）"))
+    _note(tr("修改：", "Edited: ") + label + ("" if job["reply"].get("ok") else tr("（出错）", " (error)")))
 
 
 def _export():
@@ -310,7 +315,7 @@ def _export():
     file = _copy_to(doc, "pull", 3)
     if not file:
         return {"ok": False, "err": "could not save a copy of the document\n"}
-    _note("复制场景到后台工作台")
+    _note(tr("复制场景到后台工作台", "Copied the scene to the background workbench"))
     return {"ok": True, "out": "", "path": file, "folder": doc.GetDocumentPath(), "name": doc.GetDocumentName()}
 
 

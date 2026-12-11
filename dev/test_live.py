@@ -189,7 +189,7 @@ bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
           p.stdout.startswith("Claude 查看或修改这个场景时") and p.stdout.strip().endswith("backups"), (p.stdout + p.stderr).strip()[-200:])
     live("run", "-c", "import sys; sys.modules['live'].host['log']().extend(['修改：加一个立方体和一个球', '已拒绝修改（开关未打开）'])")
     time.sleep(1.5)
-    p = live("run", "-c", "import sys; p = sys.modules['live']._panel; print(p.GetBool(1001)); print(p.GetString(1002))")
+    p = live("run", "-c", "import sys; p = sys.modules['live']._panel; print(p.switch.on); print(p.GetString(1002))")
     check("the panel shows the switch and what was done, in the user's words",
           p.stdout.startswith("True") and "修改：加一个立方体和一个球" in p.stdout and "已拒绝修改（开关未打开）" in p.stdout, p.stderr.strip()[-200:])
 
@@ -199,16 +199,16 @@ bridge.change(ball); ball.SetAbsPos(c4d.Vector(300, 0, 0))
     s1 = c4d("status").stdout
     live("run", "-c", "c4d.CallCommand(%d)" % 1000007)
     time.sleep(1.5)
-    p = live("run", "-c", "import sys; p = sys.modules['live']._panel; print(p.GetBool(1001)); print(p.GetString(1002))")
-    check("closing the panel window keeps the permission, it shows again when reopened, and a script without a note is called 一段脚本",
-          "edits allowed" in s1 and p.stdout.startswith("True") and "查看：一段脚本" in p.stdout, (s1 + p.stdout + p.stderr).strip()[-300:])
+    p = live("run", "-c", "import sys; p = sys.modules['live']._panel; print(p.switch.on); print(p.GetString(1002))")
+    check("closing the panel window keeps the permission, it shows again when reopened, and a script without a note is called 一段脚本 (a script)",
+          "edits allowed" in s1 and p.stdout.startswith("True") and "查看：一段脚本" in p.stdout or "Looked: a script" in p.stdout, (s1 + p.stdout + p.stderr).strip()[-300:])
 
     code = ("import glob, os, sys\nf = max(glob.glob(os.path.join(sys.argv[1], '*.c4d')), key=os.path.getmtime)\n"
             "n = bridge.queue_add(f)\nprint(bridge.queue())\nbridge.queue_remove(n)\n"
             "print('panel:', ' / '.join(sys.modules['live'].host['log']()[-2:]))")
     p = live("run", "-", os.path.join(cli.HOME, "backups"), stdin=code)
     check("the Render Queue can be filled and emptied without --edit, and the panel says so",
-          p.returncode == 0 and "Untitled" in p.stdout and "渲染队列：加入" in p.stdout and "渲染队列：移除" in p.stdout,
+          p.returncode == 0 and "Untitled" in p.stdout and ("渲染队列：加入" in p.stdout or "Render Queue: added" in p.stdout) and ("渲染队列：移除" in p.stdout or "Render Queue: removed" in p.stdout),
           (p.stdout + p.stderr).strip()[-300:])
 
     p = c4d("pull", timeout=400)
