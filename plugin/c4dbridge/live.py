@@ -183,5 +183,8 @@ class OpenPanel(plugins.CommandData):
 
 
 def register():
+    icon = c4d.bitmaps.BaseBitmap()       # res/icon.png, drawn by dev/make_icon.py
+    if icon.InitWith(os.path.join(os.path.dirname(os.path.abspath(__file__)), "res", "icon.png"))[0] != c4d.IMAGERESULT_OK:
+        icon = None
     plugins.RegisterMessagePlugin(PUMP_ID, "C4D Bridge", 0, Pump())
-    plugins.RegisterCommandPlugin(PANEL_ID, "C4D Bridge", 0, None, tr("Agent 能否编辑场景，以及它做过什么", "Whether agents may edit the scene, and what they did"), OpenPanel())
+    plugins.RegisterCommandPlugin(PANEL_ID, "C4D Bridge", 0, icon, tr("Agent 能否编辑场景，以及它做过什么", "Whether agents may edit the scene, and what they did"), OpenPanel())
