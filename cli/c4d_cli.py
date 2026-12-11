@@ -23,7 +23,9 @@ open in the background and runs the Python sent to it.
 
 Inside scripts the same helpers are available as `bridge` (see plugin/c4dbridge/bridge.py).
 
-Add -V 2026 (before the command) to pick the Cinema 4D version; the default is 2025.
+Add -V 2026 (before the command) to pick the Cinema 4D version; the default is the newest one
+installed (or C4D_BRIDGE_VERSION). A Cinema 4D outside Program Files: set C4D_BRIDGE_C4D_2026
+to the path of its Cinema 4D.exe.
 
 Live mode: the same commands, sent to the Cinema 4D the user is working in (once the plugin
 is installed there). Add --live before the command:
@@ -60,8 +62,30 @@ from ctypes import wintypes
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS = os.path.join(os.path.dirname(HERE), "plugin")
 HOME = os.path.join(os.environ["LOCALAPPDATA"], "c4d-bridge")
-VERSIONS = ("2025", "2026")
-DEFAULT_VERSION = os.environ.get("C4D_BRIDGE_VERSION", "2025")
+
+
+def find_installed():
+    """{version: path of Cinema 4D.exe} for every Cinema 4D found: the "Maxon Cinema 4D 2026"
+    style folders in Program Files, and C4D_BRIDGE_C4D_<version>=<path of Cinema 4D.exe> for
+    one installed elsewhere (that also overrides what was found)."""
+    found = {}
+    roots = {os.environ.get(k) for k in ("ProgramW6432", "ProgramFiles")} - {None}
+    for root in roots:
+        for d in (os.listdir(root) if os.path.isdir(root) else []):
+            m = re.match(r"Maxon Cinema 4D (\d{4})$", d)
+            if m and os.path.exists(os.path.join(root, d, "Cinema 4D.exe")):
+                found[m.group(1)] = os.path.join(root, d, "Cinema 4D.exe")
+    for k, v in os.environ.items():
+        m = re.match(r"C4D_BRIDGE_C4D_(\d{4})$", k.upper())
+        if m and v:
+            found[m.group(1)] = v
+    return found
+
+
+INSTALLED = find_installed()
+VERSIONS = tuple(sorted(INSTALLED)) or ("2026",)
+# without -V: C4D_BRIDGE_VERSION if set, else the newest Cinema 4D installed
+DEFAULT_VERSION = os.environ.get("C4D_BRIDGE_VERSION") or VERSIONS[-1]
 # A workbench of its own, e.g. for tests, so that stopping or emptying it does not get in
 # the way of others using the shared one: C4D_BRIDGE_NAME=test gives "workbench-2025-test".
 NAME = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("C4D_BRIDGE_NAME", ""))
@@ -72,7 +96,7 @@ LIVE = None   # with --live: the state (port, token, pid, version) of the user's
 
 
 def exe(version):
-    return r"C:\Program Files\Maxon Cinema 4D %s\Cinema 4D.exe" % version
+    return INSTALLED.get(version) or r"C:\Program Files\Maxon Cinema 4D %s\Cinema 4D.exe" % version
 
 
 def path(version, kind):
@@ -271,7 +295,8 @@ def status(version):
 def launch(version, idle_min):
     """Start Cinema 4D for the workbench. Returns an error text, or None when it is on its way."""
     if not os.path.exists(exe(version)):
-        return "Cinema 4D %s is not installed at %s" % (version, exe(version))
+        return ("Cinema 4D %s is not installed at %s; if it is somewhere else, set C4D_BRIDGE_C4D_%s "
+                "to the path of its Cinema 4D.exe" % (version, exe(version), version))
     prefs = prepare_prefs(version, "prefs-%s" + SUFFIX)
     if not prefs:
         return "no settings folder of Cinema 4D %s with a licence choice found; open Cinema 4D %s normally once" % (version, version)

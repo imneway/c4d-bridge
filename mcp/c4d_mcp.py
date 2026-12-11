@@ -1,7 +1,7 @@
 """The `c4d` command as an MCP server, so that an agent gets it as ready-made tools and sees
 pictures directly. Each tool call runs `cli\\c4d_cli.py` once; nothing else is kept here.
 
-Register it (once):  claude mcp add c4d --scope user -- python D:\\Dev\\Projects\\c4d-bridge\\mcp\\c4d_mcp.py
+Register it (once):  claude mcp add c4d --scope user -- python <this repository>\\mcp\\c4d_mcp.py
 Standard library only. Speaks MCP over standard input/output, one JSON message per line.
 """
 import base64
@@ -19,14 +19,14 @@ PICTURES = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "c4d-bridge", "pic
 MAX_INLINE = 3_500_000      # bytes; larger pictures are only named, not sent along
 NO_WINDOW = 0x08000000
 
-INSTRUCTIONS = """Cinema 4D through c4d-bridge. A background Cinema 4D ("workbench", no window) starts by itself on the first call (about 12 s) and keeps its scene and variables between calls; version "2025" or "2026" picks which one.
+INSTRUCTIONS = """Cinema 4D through c4d-bridge. A background Cinema 4D ("workbench", no window) starts by itself on the first call (about 12 s) and keeps its scene and variables between calls; version (e.g. "2026") picks which one; without it the newest installed.
 - c4d_run executes Python with c4d, doc (the document) and bridge (helpers) ready. Build a whole set-up in one call. bridge.octane has ready-made Octane set-ups: material, assign, light, environment, camera, settings.
 - Renders for checking: small (about 600 px) and samples 32 to 128; a large, high-sample render only when the user asks for the final picture. To judge brightness or colour, measure pixels in a c4d_run script instead of looking at many renders.
 - To look: c4d_scene (summary), c4d_shot (quick grey picture), c4d_render (Octane), c4d_describe NAME (parameter ids; "type:ID" for a type not in the scene), c4d_types (type ids).
 - live=true talks to the Cinema 4D the user has open (only after `c4d install` and a restart). Scripts there get a copy of the open scene; to change the real one pass edit=true with a short Chinese note the user reads in the panel. That is refused until the user ticks "允许 Claude 修改这个场景" in the Claude Bridge panel: ask them. In edit scripts use bridge.insert(new), bridge.change(existing) before changing it, bridge.remove(x), so Ctrl+Z works. Read-only only protects the open scene technically, but anything else that changes something (writing or deleting files, preferences, other documents) is an edit all the same: use edit=true and a note. Exception the user agreed to: the Render Queue through bridge.queue(), queue_add(file, take=), queue_start(), queue_stop(), queue_remove(i), allowed at any time. c4d_render with live=true copies the open scene into the workbench and renders it there.
 - Exit codes in the results: 0 ok, 1 error, 3 refused (the user has not allowed edits), 124 timed out and interrupted, 125 stuck in a call that cannot be interrupted (wait, or c4d_status)."""
 
-VERSION = {"type": "string", "enum": ["2025", "2026"], "description": "Cinema 4D version; without it the running workbench, else 2025"}
+VERSION = {"type": "string", "description": "Cinema 4D version, e.g. \"2026\"; without it the running workbench, else the newest installed"}
 LIVE = {"type": "boolean", "description": "the Cinema 4D the user has open instead of the workbench"}
 SIZE = {"type": "string", "description": "WIDTHxHEIGHT, e.g. 1280x720"}
 FILE = {"type": "string", "description": "where to write the picture (.png or .jpg); without it a new file in %LOCALAPPDATA%\\c4d-bridge\\pictures"}
@@ -163,7 +163,7 @@ def cancel_commands(name, a):
     version, live = a.get("version"), bool(a.get("live"))
     if name == "c4d_render" and live:
         # the render itself runs in the workbench of the open Cinema 4D's version
-        return [(["cancel"], v, False) for v in ([version] if version else ["2025", "2026"])]
+        return [(["cancel"], v, False) for v in ([version] if version else ["2024", "2025", "2026", "2027"])]
     return [(["cancel"], version, live)]
 
 
