@@ -133,7 +133,7 @@ class Panel(gui.GeDialog):
         self.switch = Switch()
 
     def CreateLayout(self):
-        self.SetTitle("Claude Bridge")
+        self.SetTitle("C4D Bridge")
         self.GroupBegin(0, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, cols=1)
         self.GroupBorderSpace(10, 10, 10, 10)
         self.GroupSpace(0, 8)
@@ -183,5 +183,5 @@ class OpenPanel(plugins.CommandData):
 
 
 def register():
-    plugins.RegisterMessagePlugin(PUMP_ID, "Claude Bridge", 0, Pump())
-    plugins.RegisterCommandPlugin(PANEL_ID, "Claude Bridge", 0, None, tr("Agent 能否编辑场景，以及它做过什么", "Whether agents may edit the scene, and what they did"), OpenPanel())
+    plugins.RegisterMessagePlugin(PUMP_ID, "C4D Bridge", 0, Pump())
+    plugins.RegisterCommandPlugin(PANEL_ID, "C4D Bridge", 0, None, tr("Agent 能否编辑场景，以及它做过什么", "Whether agents may edit the scene, and what they did"), OpenPanel())

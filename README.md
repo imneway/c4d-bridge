@@ -3,7 +3,7 @@
 Lets an AI agent (Claude Code, or any MCP client) drive Cinema 4D quickly on Windows.
 
 - **Workbench**: a background Cinema 4D without a window starts on the first call and keeps its scene between calls; a script runs in about 0.1 s instead of the 10+ s of starting `c4dpy` each time.
-- **Live mode**: reads the Cinema 4D you have open. It changes your scene only after you turn on the switch in the Claude Bridge panel; every change is one Ctrl+Z and a backup is saved first.
+- **Live mode**: reads the Cinema 4D you have open. It changes your scene only after you turn on the switch in the C4D Bridge panel; every change is one Ctrl+Z and a backup is saved first.
 - **Octane helpers**: renders with a chosen size and sample count, ready-made materials, lights, environment and camera.
 - **MCP server** with the same tools; pictures come back inline.
 
@@ -14,7 +14,7 @@ Status: personal tool, made public as is. Tested on Windows 11 with Cinema 4D 20
 1. Python 3.9+ on PATH. Cinema 4D is found in `Program Files`; for another place set `C4D_BRIDGE_C4D_2026=<path of Cinema 4D.exe>`.
 2. Put `cli` on PATH (or call `python cli\c4d_cli.py`).
 3. MCP: `claude mcp add c4d --scope user -- python <this folder>\mcp\c4d_mcp.py`
-4. Live mode: `c4d -V 2026 install`, then restart Cinema 4D and open Extensions > Claude Bridge.
+4. Live mode: `c4d -V 2026 install`, then restart Cinema 4D and open Extensions > C4D Bridge.
 
 ## Use
 

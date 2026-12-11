@@ -11,8 +11,8 @@ runs right there, one after another.
 Live: the user's own Cinema 4D, with a window, when this plugin has been installed into it
 (`c4d install`). The person working there comes first:
 - a script sees a copy of the open document, unless it was sent with --edit;
-- --edit is refused unless the user has ticked "allow edits" in the Claude Bridge panel,
-  and the tick only holds for the document it was given for and while the panel is open;
+- --edit is refused unless the user has turned on "allow agent to edit scene" in the C4D Bridge panel,
+  and the switch only holds for the document it was turned on for;
 - before an edit a backup copy of the document is saved, and the edit is one undo step;
 - no rendering, opening, saving or closing of files here, and no quitting.
 
@@ -286,7 +286,7 @@ def _run_live(job):
         return
     if not _allowed():
         job["reply"] = {"ok": False, "refused": True, "err": "edits are not allowed: the user has to turn on the switch "
-                        "\"允许 Agent 编辑场景\" (in English: \"Allow agent to edit scene\") at the top of the Claude Bridge panel (Extensions menu) of this "
+                        "\"允许 Agent 编辑场景\" (in English: \"Allow agent to edit scene\") at the top of the C4D Bridge panel (Extensions menu) of this "
                         "document; it turns green\n"}
         _note(tr("已拒绝修改（开关未打开）：", "Edit refused (switch is off): ") + label)
         return

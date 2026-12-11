@@ -34,7 +34,7 @@ is installed there). Add --live before the command:
     c4d --live run script.py          the script gets a COPY of the open document
     c4d --live run --edit --note "调亮主灯" script.py
                                       the script changes the open document; only works while
-                                      the user has ticked "allow edits" in the Claude Bridge
+                                      the user has turned on "allow agent to edit scene" in the C4D Bridge
                                       panel; one undo step, and a backup copy is saved first.
                                       The note is what the user reads in the panel.
     c4d pull                          copy the user's open scene into the workbench, to
@@ -805,7 +805,7 @@ def install(version, on):
     if on:
         os.makedirs(os.path.dirname(link), exist_ok=True)
         subprocess.run(["cmd", "/c", "mklink", "/J", link, os.path.join(PLUGINS, "c4dbridge")], check=True, stdout=subprocess.DEVNULL)
-        say("installed for Cinema 4D %s: %s\nIt takes effect the next time Cinema 4D %s is started; the panel is Extensions > Claude Bridge." % (version, link, version))
+        say("installed for Cinema 4D %s: %s\nIt takes effect the next time Cinema 4D %s is started; the panel is Extensions > C4D Bridge." % (version, link, version))
     else:
         say("removed from Cinema 4D %s" % version)
     return 0
