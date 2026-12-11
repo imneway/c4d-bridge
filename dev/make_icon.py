@@ -1,32 +1,36 @@
 """Draws plugin/c4dbridge/res/icon.png, the icon of C4D Bridge in Cinema 4D's menus (64 x 64,
-shown at 32 x 32 or at double size on high-resolution screens). Needs Pillow; only for
-redrawing the icon, the plugin itself just loads the PNG."""
+shown at 32 x 32 or at double size on high-resolution screens): Lucide's "workflow" icon,
+https://lucide.dev/icons/workflow (ISC License, Copyright (c) Lucide Icons and Contributors).
+Needs Pillow; only for redrawing the icon, the plugin itself just loads the PNG."""
 import os
 import sys
 from PIL import Image, ImageDraw
 
-N = 1024                      # drawn large, then shrunk for smooth edges
+N = 1536                      # drawn large, then shrunk for smooth edges
+K = N / 24                    # Lucide draws on a 24 x 24 grid with lines 2 wide
 GREY = (222, 222, 222, 255)
-BLUE = (79, 150, 255, 255)
 
 
 def icon(size=64):
     im = Image.new("RGBA", (N, N), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    w = int(N * 0.085)                                   # line width
-    left, right, deck = int(N * 0.10), int(N * 0.90), int(N * 0.66)
-    # arch over the deck
-    d.arc([left, int(N * 0.20), right, deck + int(N * 0.46)], 180, 360, fill=GREY, width=w)
-    # hangers between arch and deck
-    for x in (0.32, 0.5, 0.68):
-        X = int(N * x)
-        d.line([X, int(N * 0.30) if x == 0.5 else int(N * 0.36), X, deck], fill=GREY, width=int(w * 0.6))
-    # deck, in the accent colour
-    d.rounded_rectangle([int(N * 0.04), deck - w // 2, int(N * 0.96), deck + w // 2], radius=w // 2, fill=BLUE)
-    # piers
-    for x in (0.16, 0.84):
-        X = int(N * x)
-        d.rounded_rectangle([X - w // 2, deck, X + w // 2, int(N * 0.90)], radius=w // 3, fill=GREY)
+    w = round(2 * K)
+
+    def p(x, y):
+        return round(x * K), round(y * K)
+
+    def dot(x, y):            # round line ends
+        d.ellipse([*p(x - 1, y - 1), *p(x + 1, y + 1)], fill=GREY)
+
+    # <rect width="8" height="8" x="3" y="3" rx="2" /> and the one at 13,13 (stroke centred on the edge)
+    for x, y in ((3, 3), (13, 13)):
+        d.rounded_rectangle([*p(x - 1, y - 1), *p(x + 9, y + 9)], radius=round(3 * K), outline=GREY, width=w)
+    # <path d="M7 11v4a2 2 0 0 0 2 2h4" />
+    d.line([*p(7, 11), *p(7, 15)], fill=GREY, width=w)
+    d.arc([*p(6, 12), *p(12, 18)], 90, 180, fill=GREY, width=w)   # corner of radius 2 around 9,15; PIL draws the width inwards
+    d.line([*p(9, 17), *p(13, 17)], fill=GREY, width=w)
+    for x, y in ((7, 11), (13, 17)):
+        dot(x, y)
     return im.resize((size, size), Image.LANCZOS)
 
 

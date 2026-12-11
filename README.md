@@ -30,3 +30,5 @@ c4d --live run --edit --note "what changes" script.py
 `-V 2026` before the command picks the version (default: the newest installed). Helpers available in scripts are listed at the top of `plugin\c4dbridge\bridge.py`. Design notes (in Chinese): `开发方案.md`.
 
 Note: the plugin uses Maxon's test plugin ids (1000006, 1000007); they may clash with other plugins under development.
+
+The menu icon is Lucide's "workflow" icon (ISC License, see `plugin\c4dbridge\res\LICENSE-lucide.txt`).
