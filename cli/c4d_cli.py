@@ -436,7 +436,11 @@ def launch(version, idle_min):
     return None
 
 
-def start(version, idle_min=60, quiet=False):
+IDLE_MIN = 15   # a workbench nobody uses quits after this many minutes: it holds memory and
+                # graphics memory the user may want for their own renders; starting again takes ~12 s
+
+
+def start(version, idle_min=IDLE_MIN, quiet=False):
     t = time.time()
     launched = False
     while time.time() - t < 240:
@@ -847,7 +851,7 @@ def main():
     ap.add_argument("--live", action="store_true", help="talk to the Cinema 4D the user is working in, not to the workbench")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("start")
-    p.add_argument("--idle", type=float, default=60, help="quit by itself after this many idle minutes (0 = never)")
+    p.add_argument("--idle", type=float, default=IDLE_MIN, help="quit by itself after this many idle minutes (default %g, 0 = never)" % IDLE_MIN)
     for name in ("stop", "restart"):
         sub.add_parser(name).add_argument("--force", action="store_true", help="also while it runs a job")
     sub.add_parser("status")

@@ -117,6 +117,9 @@ print("built", len(doc.GetObjects()))
           "cancelled before it started" in q["content"][0]["text"] and r["isError"] and "cancelled" in text and "slow finished" not in text and time.time() - t < 10,
           "%.1fs  %s" % (time.time() - t, text[-120:]))
 
+    bad, text, _, _ = tool("c4d_stop")
+    check("c4d_stop closes the workbench", not bad and "stopped" in text, text[-160:])
+
     r = ask("no/such/method")
     check("an unknown request gets an error answer", "error" in r)
 finally:

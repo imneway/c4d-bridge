@@ -24,6 +24,7 @@ INSTRUCTIONS = """Cinema 4D through c4d-bridge. A background Cinema 4D ("workben
 - Renders for checking: small (about 600 px) and samples 32 to 128; a large, high-sample render only when the user asks for the final picture. To judge brightness or colour, measure pixels in a c4d_run script instead of looking at many renders.
 - To look: c4d_scene (summary), c4d_shot (quick grey picture), c4d_render (Octane), c4d_describe NAME (parameter ids; "type:ID" for a type not in the scene), c4d_types (type ids).
 - live=true talks to the Cinema 4D the user has open (only after `c4d install` and a restart). Scripts there get a copy of the open scene; to change the real one pass edit=true with a short note the user reads in the panel, in their language. That is refused until the user turns on the switch at the top of the C4D Bridge panel ("允许 Agent 编辑场景"; it turns green): ask them. In edit scripts use bridge.insert(new), bridge.change(existing) before changing it, bridge.remove(x), so Ctrl+Z works. Read-only only protects the open scene technically, but anything else that changes something (writing or deleting files, preferences, other documents) is an edit all the same: use edit=true and a note. Exception the user agreed to: the Render Queue through bridge.queue(), queue_add(file, take=), queue_start(), queue_stop(), queue_remove(i), allowed at any time. c4d_render with live=true copies the open scene into the workbench and renders it there.
+- When you are done with Cinema 4D for now (say, after a batch of renders, or the task is finished), call c4d_stop: an open workbench holds memory and graphics memory the user needs for their own renders. Starting it again later takes about 12 s.
 - Exit codes in the results: 0 ok, 1 error, 3 refused (the user has not allowed edits), 124 timed out and interrupted, 125 stuck in a call that cannot be interrupted (wait, or c4d_status)."""
 
 VERSION = {"type": "string", "description": "Cinema 4D version, e.g. \"2026\"; without it the running workbench, else the newest installed"}
@@ -63,6 +64,8 @@ TOOLS = [
     tool("c4d_open", "Open a .c4d file in the workbench (replaces its document).", {"file": {"type": "string"}, "version": VERSION}, ["file"]),
     tool("c4d_save", "Save the workbench document as a .c4d file.", {"file": {"type": "string"}, "version": VERSION}, ["file"]),
     tool("c4d_reset", "Empty the workbench: new document, no variables kept.", {"version": VERSION}),
+    tool("c4d_stop", "Close the workbench, to give its memory and graphics memory back to the user. Refused while it "
+         "runs a job (maybe another session's). It also closes by itself after 15 idle minutes.", {"version": VERSION}),
     tool("c4d_status", "Which workbenches and open Cinema 4Ds are there, and what they are doing."),
     tool("c4d_cancel", "Interrupt the script or render that is running.", {"version": VERSION, "live": LIVE}),
 ]
@@ -141,7 +144,7 @@ def call(name, a):
         code, text = cli(["pull"], version)
     elif name in ("c4d_open", "c4d_save"):
         code, text = cli([name[4:], "--", a["file"]], version)
-    elif name in ("c4d_reset", "c4d_status", "c4d_cancel"):
+    elif name in ("c4d_reset", "c4d_status", "c4d_cancel", "c4d_stop"):
         code, text = cli([name[4:]], version, live and name == "c4d_cancel")
     else:
         return [{"type": "text", "text": "unknown tool %s" % name}], True
